@@ -328,6 +328,18 @@ public final class InputHarness extends Instrumentation {
   // Pause in the middle of a knob drag (Home): the grab ends (GESTURE_END),
   // exactly once.
   private void pauseMidDrag() throws Exception {
+    // The keyboard of the text field the previous step left must be down
+    // before Home: Home while its hide is still in flight leaves the window's
+    // IME back animation controller set (the platform's), and the first Back
+    // later goes to it - the second-Back fallback in back(). The knob press
+    // below would move the focus away from the field and start that hide
+    // right before Home, so the focus leaves the field first (the image).
+    tapAt(center(IMG));
+    boolean down = waitFor(() -> {
+      try { return !shell("dumpsys input_method").contains("mInputShown=true"); }
+      catch (Exception e) { return false; }
+    }, 3000);
+    if (!down) say("  (the keyboard was still up before the Home step)");
     SystemClock.sleep(500);
     clearLog();
     float[] c = knobGrip();
@@ -624,9 +636,20 @@ public final class InputHarness extends Instrumentation {
     check(waitLog("FOCUS input 1", 3000) != null, "tap on the text field focuses it");
     clearLog();
     key(KeyEvent.KEYCODE_A, 0);
-    List<String> ev = waitEvents("KEY UP input 65", 3000);
-    check(order(ev, "KEY DOWN input 65 0", "KEY CHAR input 97 0", "KEY UP input 65 0"),
-          "a key: KEYDOWN, KEYCHAR 'a', KEYUP");
+    List<String> ev = waitEvents("KEY CHAR input 97", 3000);
+    SystemClock.sleep(300);
+    ev = events();
+    // A text field is the input method's editor (Stage 5), and Android hands
+    // a hardware key to the input method first: one that types it itself
+    // (Gboard does) commits the character - a KEYCHAR, no KEYDOWN / KEYUP -
+    // one that passes it on leaves the key path. One 'a' either way.
+    final boolean keyPath = contains(ev, "KEY DOWN input 65 0");
+    check(count(ev, "KEY CHAR input 97") == 1
+          && (keyPath ? order(ev, "KEY DOWN input 65 0", "KEY CHAR input 97 0", "KEY UP input 65 0")
+                      : count(ev, "KEY UP input 65") == 0),
+          "a key: KEYDOWN, KEYCHAR 'a', KEYUP - or its KEYCHAR alone when the input method typed it; one 'a' ("
+          + (keyPath ? "the key path" : "through the input method") + ")");
+    say("PATH: a hardware letter in the text field came " + (keyPath ? "on the key path" : "through the input method"));
     clearLog();
     // Shift on its own: a key with the state after it, no KEYCHAR.
     int sh = KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON;
@@ -653,9 +676,16 @@ public final class InputHarness extends Instrumentation {
     clearLog();
     // Tab moves the focus on.
     key(KeyEvent.KEYCODE_TAB, 0);
-    String f = waitLog("FOCUS ", 3000);
+    String f = waitLogMatching("FOCUS input 0", l -> true, 3000);
     ev = events();
-    check(f != null && contains(ev, "FOCUS input 0"), "Tab: the focus leaves the text field");
+    if (f == null) {
+      // Where did it go? The platform layer's and the input pipeline's view.
+      say("  Tab did not reach neui; logcat:");
+      for (String l : shell("logcat -d -v threadtime -s neui:I neui-ev:I InputMethodManager:* ImeTracker:* "
+                            + "InputDispatcher:* ViewRootImpl:*").split("\n"))
+        if (!l.contains("TICK") && !l.contains("ANIM")) say("    " + l);
+    }
+    check(f != null, "Tab: the focus leaves the text field");
     check(count(ev, "KEY DOWN input 9") == 0, "Tab is traversal, not a KEYDOWN");
     clearLog();
     // A key Android keeps for itself: volume - no event in neui.
@@ -692,10 +722,46 @@ public final class InputHarness extends Instrumentation {
   }
 
   private void back() throws Exception {
-    SystemClock.sleep(300);
+    // With the text field focused its input method is up, and Back would
+    // first close the keyboard (Android's order, Stage 5): the focus goes to
+    // the image first, until the keyboard has stayed down for a moment (after
+    // the Home + return just before, the system may bring it back on its
+    // own). A drag Home left down is cancelled first: the dispatcher refuses
+    // a new injected DOWN until it is.
+    waitFor(activity::hasWindowFocus, 3000);
+    getUiAutomation().injectInputEvent(cancelEvent(SystemClock.uptimeMillis()), true);
+    Cond down = () -> {
+      try { return !shell("dumpsys input_method").contains("mInputShown=true"); }
+      catch (Exception e) { return false; }
+    };
+    for (int i = 0; i < 4; ++i) {
+      SystemClock.sleep(300);
+      tapAt(center(IMG));
+      if (waitFor(down, 2000)) {
+        SystemClock.sleep(800);
+        if (down.ok()) break;
+      }
+    }
     clearLog();
     getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
-    check(waitLog("QUIT veto", 3000) != null, "Back: APP_QUIT delivered, the client vetoes it");
+    boolean vetoed = waitLog("QUIT veto", 3000) != null;
+    if (!vetoed && shell("logcat -d -s ImeTracker:*").contains("fromUser true")) {
+      // The input method's back callback was still registered from the
+      // keyboard that just went (seen with Gboard on this image, about one
+      // run in six): it took this Back. Android's order, not neui's - the
+      // next Back is the app's.
+      say("FALLBACK: the first Back went to the input method (its back callback outlived the keyboard); Back again");
+      getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
+      vetoed = waitLog("QUIT veto", 3000) != null;
+    }
+    if (!vetoed) {
+      say("  Back brought no APP_QUIT; keyboard shown: "
+          + shell("dumpsys input_method").contains("mInputShown=true") + "; log:");
+      for (String l : shell("logcat -d -v threadtime -s neui:I neui-ev:I ImeTracker:* CoreBackPreview:*")
+                          .split("\n"))
+        if (!l.contains("TICK") && !l.contains("ANIM")) say("    " + l);
+    }
+    check(vetoed, "Back: APP_QUIT delivered, the client vetoes it");
     SystemClock.sleep(500);
     check(!activity.isFinishing() && !activity.isDestroyed(), "Back vetoed: the Activity stays");
   }

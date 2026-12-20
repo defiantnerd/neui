@@ -138,6 +138,9 @@ final class NeuiDialogs {
                          & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
                         == android.content.res.Configuration.UI_MODE_NIGHT_YES;
         w.setBackgroundDrawable(new ColorDrawable(night ? 0xFF2B2B2B : 0xFFECECEC));
+        // The soft keyboard pans the window to the caret (NeuiSurfaceView's
+        // focused rect), as a Dialog with a text field would.
+        w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN);
         if (!e.modal) {
           w.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
           w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
@@ -192,6 +195,7 @@ final class NeuiDialogs {
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
       super.onWindowFocusChanged(hasFocus);
+      if (!hasFocus) NeuiActivity.releaseKeys(entry.frameId);
       NeuiBridge.post(NeuiBridge.EV_FOCUS, entry.frameId, hasFocus ? 1 : 0, 0, 0, 0);
     }
   }
@@ -439,6 +443,17 @@ final class NeuiDialogs {
     }
     NeuiActivity next = NeuiBridge.activity;
     if (any && next != null && next != a) attachAll(next);
+  }
+
+  /** The view of DIALOG frame `frame`, while its window is up (UI thread). */
+  static NeuiSurfaceView viewFor(int frame) {
+    for (Entry e : entries) {
+      if (e instanceof DialogEntry && ((DialogEntry) e).frameId == frame) {
+        FrameDialog d = ((DialogEntry) e).dialog;
+        return d != null ? d.view : null;
+      }
+    }
+    return null;
   }
 
   /** The mouse pointer's icon over the dialogs' views too (one cursor per session). */

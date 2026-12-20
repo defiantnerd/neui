@@ -188,12 +188,15 @@ endfunction()
 #   [NO_GLUE]                            leave the glue out of classes.dex (an
 #                                        APK that instruments another one, which
 #                                        has it already)
-#   [ASSETS "<src under the source dir>|<path under assets/>"...])
+#   [ASSETS "<src under the source dir>|<path under assets/>"...]
+#   [RES <directory>])                   Android resources (res/xml/...),
+#                                        compiled with aapt2 - a test IME's
+#                                        method.xml, say
 #
 # The manifest template sees @NEUI_APK_PACKAGE@, @NEUI_APK_LIBRARY@,
 # @NEUI_APK_LABEL@, @NEUI_APK_MIN_SDK@ and @NEUI_APK_TARGET_SDK@.
 function(neui_android_apk name)
-  cmake_parse_arguments(APK "NO_GLUE" "LIBRARY;PACKAGE;LABEL;MANIFEST" "JAVA_SOURCES;ASSETS" ${ARGN})
+  cmake_parse_arguments(APK "NO_GLUE" "LIBRARY;PACKAGE;LABEL;MANIFEST;RES" "JAVA_SOURCES;ASSETS" ${ARGN})
   _neui_android_find_tools()
   set(w "${NEUI_ANDROID_WORK_DIR}")
   set(dir "${CMAKE_BINARY_DIR}/apk/${name}")
@@ -290,14 +293,24 @@ function(neui_android_apk name)
     endforeach()
   endif()
 
+  set(res_arg "")
+  if(APK_RES)
+    get_filename_component(res_dir "${APK_RES}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+    file(GLOB_RECURSE res_files "${res_dir}/*")
+    list(APPEND deps ${res_files})
+    list(APPEND steps
+      COMMAND "${NEUI_ANDROID_AAPT2}" compile --dir "${res_dir}" -o "${dir}/res.zip")
+    set(res_arg "${dir}/res.zip")
+  endif()
+
   add_custom_command(
     OUTPUT "${dir}/${name}.apk"
     COMMAND ${CMAKE_COMMAND} -E rm -rf "${stage}" "${dir}/classes" "${dir}/dex"
-            "${dir}/unaligned.apk" "${dir}/aligned.apk"
+            "${dir}/unaligned.apk" "${dir}/aligned.apk" "${dir}/res.zip"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${stage}"
     ${steps}
     COMMAND "${NEUI_ANDROID_AAPT2}" link -o "${dir}/unaligned.apk"
-            --manifest "${dir}/AndroidManifest.xml" -I "${NEUI_ANDROID_JAR}" ${assets_arg}
+            --manifest "${dir}/AndroidManifest.xml" -I "${NEUI_ANDROID_JAR}" ${assets_arg} ${res_arg}
     COMMAND ${CMAKE_COMMAND} -E chdir "${stage}" "${NEUI_ANDROID_ZIP}" -qr "${dir}/unaligned.apk" ${zip_inputs}
     COMMAND "${NEUI_ANDROID_ZIPALIGN}" -f -P 16 4 "${dir}/unaligned.apk" "${dir}/aligned.apk"
     COMMAND "${NEUI_ANDROID_APKSIGNER}" sign --ks "${w}/debug.keystore" --ks-pass pass:android

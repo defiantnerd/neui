@@ -55,6 +55,7 @@ add_executable(neui_tests
   test_keys_android.cpp
   test_input_android.cpp
   test_dialog_android.cpp
+  test_ime_android.cpp
   test_touch_gesture.cpp
   # mujson lives in the core lib, but the suite links no library, so its TU is
   # compiled directly into the test executable (same pattern as the *.cpp above).
@@ -645,6 +646,32 @@ if(ANDROID)
              COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/dialog_close.sh"
                      "${CMAKE_BINARY_DIR}/apk/neui_dialog_client/neui_dialog_client.apk")
     set_tests_properties(neui_android_dialog_close PROPERTIES RUN_SERIAL ON TIMEOUT 180)
+  endif()
+
+  # The text-input harness (Stage 5): a test-only client with text fields of
+  # every kind, a read-only field, an editable GRID and a modal DIALOG with a
+  # field (tests/android/text_client.cpp), an Instrumentation that drives it
+  # and asks Android about the keyboard and the clipboard (TextHarness.java),
+  # and a scripted input method in the harness APK (ScriptIme.java, with the
+  # method.xml resource an IME needs) that the harness selects for the run.
+  add_library(neui_text_client SHARED android/text_client.cpp)
+  target_link_libraries(neui_text_client PRIVATE neui neui-xplhost log)
+  target_link_options(neui_text_client PRIVATE "-Wl,-u,JNI_OnLoad")
+  neui_android_apk(neui_text_client LIBRARY neui_text_client PACKAGE org.neui.tests.text_client)
+  neui_android_apk(neui_text_harness NO_GLUE
+    PACKAGE org.neui.tests.text_harness
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/TextHarnessManifest.xml.in"
+    RES android/res
+    JAVA_SOURCES android/java/org/neui/test/TextHarness.java android/java/org/neui/test/ScriptIme.java)
+  if(CMAKE_HOST_UNIX)
+    add_test(NAME neui_android_text
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
+                     org.neui.tests.text_harness/org.neui.test.TextHarness
+                     "${CMAKE_BINARY_DIR}/apk/neui_text_client/neui_text_client.apk"
+                     "${CMAKE_BINARY_DIR}/apk/neui_text_harness/neui_text_harness.apk")
+    # It turns the screen, switches the input method and leaves the app:
+    # never alongside another test that looks at the screen.
+    set_tests_properties(neui_android_text PROPERTIES RUN_SERIAL ON TIMEOUT 420)
   endif()
 
   # The platform harness drives neui_path_example on the device's screen

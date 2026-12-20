@@ -18,8 +18,9 @@
 # What it leaves behind on the device: the APKs stay installed (nothing is
 # uninstalled, except an installed copy signed with another key, which is
 # replaced - see below). The settings a harness changes - accelerometer_rotation,
-# user_rotation, font_scale, the night mode and the display-cutout emulation
-# overlay - are snapshotted here and put back on every exit, also when the
+# user_rotation, font_scale, the night mode, the display-cutout emulation
+# overlay and the input method (the text harness selects a scripted one) -
+# are snapshotted here and put back on every exit, also when the
 # runner crashed or this script is interrupted (the harnesses restore them
 # themselves too, but an in-process `finally` does not survive a native crash).
 # A ctest timeout ends this script with SIGKILL, which no trap survives. The platform harness (AndroidSmoke) clears logcat.
@@ -61,6 +62,23 @@ enabled_cutout() {
     | sed -n 's/^ *\[x\] *\(.*display\.cutout\.emulation.*\)$/\1/p' | head -n 1
 }
 cutout=$(enabled_cutout)
+secure() { adb shell settings get secure "$1" </dev/null 2>/dev/null | tr -d '\r'; }
+# $1 single-quoted for the device's shell.
+quote_dev() { local q="'" e="'\\''"; printf "'%s'" "${1//$q/$e}"; }
+# A text-harness run that was killed (SIGKILL: no trap) leaves its scripted
+# input method selected: put the system's own back first, so that is what
+# gets snapshotted and restored.
+test_ime=org.neui.tests.text_harness/org.neui.test.ScriptIme
+if [ "$(secure default_input_method)" = "$test_ime" ]; then
+  # Only the test IME goes: disable it and select the first method left
+  # enabled (`ime reset` would reset the whole enabled set).
+  adb shell ime disable "$test_ime" </dev/null >/dev/null 2>&1
+  first=$(secure enabled_input_methods | cut -d: -f1 | cut -d';' -f1)
+  echo "${0##*/}: the scripted test IME was left selected; selecting ${first:-nothing}" >&2
+  [ -n "$first" ] && [ "$first" != null ] && adb shell ime set "$first" </dev/null >/dev/null 2>&1
+fi
+ime_default=$(secure default_input_method)
+ime_enabled=$(secure enabled_input_methods)
 restore() {
   [ -n "$accel" ] && [ "$accel" != null ] \
     && adb shell settings put system accelerometer_rotation "$accel" </dev/null >/dev/null 2>&1
@@ -86,6 +104,13 @@ restore() {
     # No wait here: whether the change has reached the app windows can only
     # be seen from inside an app (InputHarness waits on its client's insets);
     # this is the fallback for a harness that crashed before doing that.
+  fi
+  if [ -n "$ime_default" ] && [ "$ime_default" != null ] && [ "$(secure default_input_method)" != "$ime_default" ]; then
+    adb shell ime set "$ime_default" </dev/null >/dev/null 2>&1
+  fi
+  if [ -n "$ime_enabled" ] && [ "$ime_enabled" != null ] && [ "$(secure enabled_input_methods)" != "$ime_enabled" ]; then
+    # One quoted word for the device's shell: the list holds ';' (subtypes).
+    adb shell "settings put secure enabled_input_methods $(quote_dev "$ime_enabled")" </dev/null >/dev/null 2>&1
   fi
   return 0
 }

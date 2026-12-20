@@ -61,9 +61,25 @@
 // as a record. Back closes an open popup / menu / combo list, else the topmost
 // modal DIALOG, else the frame (handle_back).
 //
-// Not yet: the soft keyboard, IME and the clipboard (Stage 5), partial repaint
-// (Stage 6), file dialogs and drag and drop (Stage 7); each stub below names
-// its stage.
+// Text input (Stage 5). The focused text widget of each frame (INPUTBOX,
+// MULTILINE, a GRID's open cell editor) is published to the Java side after
+// every loop turn that changed it (ime_sync): its text with the composition
+// inside, the selection and composing region in UTF-16 units, an epoch, and
+// the EditorInfo it needs. org.neui.NeuiInputConnection keeps a mirror of it
+// that the IME edits on the UI thread; each edit comes back as the mirror's
+// new state (EV_IME_EDIT), which ime_plan (hosts/shared/android/
+// ime_android.h) turns into KEYCHARs, editing keys and on_composition calls.
+// An edit from an older epoch or for another widget is dropped (one that
+// only types or deletes at the caret is applied where the caret is now); a
+// widget that ends up elsewhere than the IME thinks, and any change from the
+// neui side, start a new epoch the mirror adopts. The soft keyboard comes up when
+// a touch or click lands on the text widget, and goes when the focus leaves
+// text. Its height is reported, not subtracted (safe_area_insets' bottom,
+// METRICS_CHANGED); the Activity's view pans so the caret stays above it.
+// The clipboard is ClipboardManager, called from this thread.
+//
+// Not yet: partial repaint (Stage 6), file dialogs and drag and drop
+// (Stage 7); each stub below names its stage.
 
 #include "host.h"
 #include "platform.h"
@@ -80,11 +96,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -95,7 +114,9 @@
 #include "../shared/metrics.h"
 #include "../shared/resource_provider.h"
 #include "../shared/touch_gesture.h"
+#include "../shared/android/clipboard_android.h"
 #include "../shared/android/dialog_android.h"
+#include "../shared/android/ime_android.h"
 #include "../shared/android/input_android.h"
 #include "../shared/android/keys_android.h"
 #include "../shared/android/theme_provider_android.h"
@@ -138,6 +159,16 @@ namespace
   jmethodID m_dismiss_box   = nullptr;  // dismissMessageBox(I)V
   jmethodID m_cancel_box    = nullptr;  // cancelMessageBox(I)V
 
+  // org.neui.NeuiIme and org.neui.NeuiClipboard (Stage 5).
+  jclass    g_ime = nullptr;
+  jmethodID m_ime_publish  = nullptr;   // publish(IIIILjava/lang/String;IIIIII)V
+  jmethodID m_ime_caret    = nullptr;   // caret(IIII)V
+  jmethodID m_ime_keyboard = nullptr;   // keyboard(IZ)V
+  jclass    g_clip = nullptr;
+  jmethodID m_clip_set = nullptr;       // setClip(Ljava/lang/String;Ljava/lang/String;JJZ)Z
+  jmethodID m_clip_get = nullptr;       // getClip()[Ljava/lang/String;
+  jmethodID m_clip_has = nullptr;       // hasText()Z
+
   // The APK's assets (NeuiActivity hands its AssetManager to nativeStart; the
   // global ref keeps the Java object - and so the native one - alive).
   jobject        g_asset_ref = nullptr;
@@ -166,19 +197,28 @@ namespace
   enum : int {
     EV_SURFACE = 1, EV_SURFACE_LOST = 2, EV_PAUSE = 3, EV_RESUME = 4, EV_DESTROY = 5,
     EV_FOCUS = 6, EV_CONFIG = 7, EV_INSETS = 8, EV_BACK = 9, EV_STOP = 10, EV_START = 11,
-    EV_MSGBOX = 12,
+    EV_MSGBOX = 12, EV_IME_INSET = 13,
     EV_TOUCH = 20, EV_MOUSE = 21, EV_HOVER = 22, EV_SCROLL = 23, EV_KEY = 24,
+    EV_IME_EDIT = 30,
   };
+  // EV_IME_EDIT kinds (NeuiInputConnection.EDIT_*).
+  enum : int { IME_EDIT_STATE = 1, IME_EDIT_ACTION = 2, IME_EDIT_COMMAND = 3 };
   // a..d: the float payload (px, scale factors); i: the int payload of an
   // input record (see NeuiBridge.EV_*); t: the input event's own time,
   // SystemClock.uptimeMillis - the CLOCK_MONOTONIC base now_ms() reads.
+  // EV_IME_EDIT: i0 widget id, i1 epoch, i2 kind, i3..i6 selection anchor /
+  // cursor and composing start / end in bytes of `text` (UTF-8; -1 = none);
+  // a command's NEUI_CMD_* in i3; i7 what the edit meant relative to the
+  // caret (ImeRelKind), i8 / i9 the code points it deleted before / after
+  // it, `text2` the text it typed.
   struct Record
   {
     int     type  = 0;
     int     frame = 0;
     float   a = 0, b = 0, c = 0, d = 0;
-    int32_t i[6]  = {};
+    int32_t i[10] = {};
     int64_t t     = 0;
+    std::string text, text2;
   };
 
   // Immortal (leaked), as platform_linux.cpp's g_windows: System.exit runs
@@ -291,6 +331,25 @@ namespace
     // GRID / SECTION spring-back after a wheel, stepped by the heartbeat.
     uint32_t  bouncing_grid_index    = 0;
     uint32_t  bouncing_section_index = 0;
+
+    // ---- Text input (ime_sync)
+    uint32_t  ime_widget   = 0;        // widget id of the published text target, 0 = none
+    uint32_t  ime_epoch    = 0;
+    neui_detail::ImeView ime_view;     // what the IME was told (or was found to agree with)
+    bool      ime_overlay  = false;    // the target draws a composition
+    uint32_t  ime_type = 0, ime_options = 0;
+    int       ime_caret[3] = { -1, -1, -1 };   // x, y, h in px, as published
+    uint32_t  ime_press    = 0;        // widget id a touch / click pressed since the last sync
+    bool      ime_kb_up    = false;    // the soft keyboard was asked for
+    bool      ime_restart  = false;    // the neui side ended a composition / the window came back: republish
+    neui_detail::ImeWidgetState ime_seen;   // the target's state at the last sync (change detection)
+    // neui keycodes whose KEYDOWN this frame took and whose KEYUP is still
+    // owed: each gets exactly one (handle_key, or release_held_keys before the
+    // frame is blocked by a modal dialog / message box, or paused).
+    std::vector<uint32_t> keys_held;
+    bool      ime_seen_valid  = false;
+    bool      ime_caret_dirty = true;  // measure the caret again (a change, a paint)
+    int       ime_b        = 0;        // the soft keyboard's height, dp (APPWINDOW only)
   };
 
   // Immortal, as the queue above.
@@ -323,6 +382,9 @@ namespace
   bool     g_reduced_motion  = false;   // ANIMATOR_DURATION_SCALE == 0
   float    g_font_scale      = 1.0f;
   int      g_insets_px[4]    = { 0, 0, 0, 0 };   // l, t, r, b (EV_INSETS)
+  int      g_ime_px          = 0;                // the soft keyboard's height (EV_IME_INSET)
+  uint32_t g_ime_epochs      = 0;                // the last epoch handed out (all frames)
+  bool     g_ime_log         = false;            // NEUI_ANDROID_IME_LOG=1: log every publish
 
   // DIALOG frames in the order their windows were made (Back closes the
   // topmost modal one). Immortal, as frames().
@@ -450,6 +512,7 @@ namespace
     f->session->paint_frame(ctx, f->widget_index, nullptr);
     painting().pop_back();
     g_in_paint = !painting().empty();
+    if (AndroidFrame* g = find_frame(id)) g->ime_caret_dirty = true;   // the paint placed the widgets
     // A paint callback reaches client code, which may have closed the frame
     // (its render context is then gone too).
     if (!(f = find_frame(id))) return;
@@ -523,6 +586,8 @@ namespace
 
   bool pan_bounce_step(AndroidFrame* f);
   void stop_fling(AndroidFrame* f);
+  void ime_before_input(AndroidFrame* f);
+  void ime_forget(AndroidFrame* f);
   void feed_pan(AndroidFrame* f, double dx, double dy, bool began, bool changed, bool ended,
                 bool momentum, bool momentum_ended);
 
@@ -822,6 +887,7 @@ namespace
   void teardown_window(AndroidFrame* f, WidgetData* wd)
   {
     Session* s = f->session;
+    ime_forget(f);   // no client code
     // Every DIALOG ends its modal show here - also one whose owner is gone
     // already (a close request on it would otherwise leave its show blocked);
     // only giving the owner its input back needs the owner.
@@ -1248,6 +1314,7 @@ namespace
             break;
           }
           const uint32_t bm = touch_buttonmap(f, true);
+          f->ime_press = widget_id_of(s, hit);   // a text widget brings up the keyboard
           s->set_focus(hit);     // FOCUS events: client code
           s->set_pressed(hit);
           send_mouse(s, a.kind == TouchActionKind::DblClick ? NEUI_EVENT_MOUSE_BUTTON_DBLCLICK
@@ -1325,8 +1392,30 @@ namespace
   // forgets the gesture, a press ends with its UP (end_press), a pan stops
   // dead, the hover goes, the mouse buttons count as released. Modifier
   // state is not kept anywhere: every event carries its own meta state.
+  // The KEYUPs this frame still owes (the frame is about to be blocked by a
+  // modal dialog or a message box, or the Activity pauses): delivered now, to
+  // the focused widget, so a KEYDOWN that opened a message box from its
+  // handler still gets its KEYUP before the box blocks. The real release that
+  // follows finds the key no longer held and is dropped. Client code.
+  void release_held_keys(AndroidFrame* f)
+  {
+    const int id = f->id;
+    while ((f = find_frame(id)) && f->session && !f->keys_held.empty()) {
+      const uint32_t key = f->keys_held.back();
+      f->keys_held.pop_back();
+      Session* s = f->session;
+      const uint32_t fw = s->_focused_widget;
+      if (fw == 0 || !s->_widgets.exists(fw) || !s->_widgets[fw].emit_events) continue;
+      neui_event_t ev = {};
+      ev.type     = NEUI_EVENT_KEYUP;
+      ev.data.key = { { s->_widgets[fw].widget_id }, key, 0 };
+      s->dispatch_event(&ev);
+    }
+  }
+
   void reset_input(AndroidFrame* f)
   {
+    ime_before_input(f);   // a composition is committed (no client code)
     const int id = f->id;
     const bool pressed = f->session && f->session->_pressed_widget != 0;
     f->gesture.reset();
@@ -1343,6 +1432,7 @@ namespace
       if (!(f = find_frame(id))) return;
     }
     f->session->set_hovered(0);
+    if ((f = find_frame(id))) release_held_keys(f);
   }
 
   void handle_touch(AndroidFrame* f, const Record& r)
@@ -1375,6 +1465,7 @@ namespace
       // order: popup menu, toast, menubar; an open combo list takes the
       // stream for itself.
       const int id = f->id;
+      ime_before_input(f);   // a running composition is committed first
       stop_fling(f);
       if (!(f = find_frame(id))) return;
       f->touch_overlay = false;
@@ -1474,6 +1565,7 @@ namespace
   void mouse_down(AndroidFrame* f, int button, float lx, float ly, uint32_t bm, uint64_t t_ms)
   {
     Session* s = f->session;
+    ime_before_input(f);   // a running composition is committed first
     if (button == 0) {
       f->swallow_release = false;
       s->tree_popup_discard_pending_release();
@@ -1498,6 +1590,7 @@ namespace
       f->last_click_x  = lx;
       f->last_click_y  = ly;
       const uint32_t hit = s->widget_at(lx, ly, f->widget_index);
+      f->ime_press = widget_id_of(s, hit);   // a text widget brings up the keyboard
       if (dbl) {
         f->last_click_ms = -1.0e9;   // a 3rd press starts a fresh single click
         send_mouse(s, NEUI_EVENT_MOUSE_BUTTON_DBLCLICK, hit, lx, ly, bm | NEUI_MK_LBUTTON);
@@ -1767,9 +1860,20 @@ namespace
     const auto plan = neui_detail::android_key_plan(down, static_cast<uint32_t>(r.i[4]), r.i[1],
                                                     r.i[2], static_cast<uint32_t>(r.i[3]));
     if (plan.drop) return;
+    // A hardware key reached neui (the IME let it through): a running
+    // composition is committed first. Not for a modifier on its own.
+    if (down && !plan.modifier) ime_before_input(f);
     const uint32_t key = plan.key, mods = plan.mods;
+    // One KEYUP per KEYDOWN: a press is remembered; a release of a key not
+    // held (released already, synthesised before a modal blocked the frame)
+    // is dropped.
+    auto& held = f->keys_held;
+    if (down && key != 0 && std::find(held.begin(), held.end(), key) == held.end()) held.push_back(key);
     if (!down) {
       if (key == 0) return;
+      auto it = std::find(held.begin(), held.end(), key);
+      if (it == held.end()) return;
+      held.erase(it);
       // The release peer of the KEYDOWN gate.
       if (s->popup_gate_key(NEUI_EVENT_KEYUP, key, mods)) return;
       const uint32_t fw = s->_focused_widget;
@@ -1814,6 +1918,506 @@ namespace
     // character must not land in the owner behind it (as on Linux).
     if (s->popup_diverts_keys()) return;
     send_char(s, plan.ch, mods);
+  }
+
+
+  // ---- Text input (Stage 5; see the top of the file) -------------------------------
+
+  using neui_detail::ImeChange;
+  using neui_detail::ImeFieldKind;
+  using neui_detail::ImeStepKind;
+  using neui_detail::ImeView;
+  using neui_detail::ImeWidgetState;
+
+  // KEYDOWN + KEYUP of an editing key to the focused widget, as a hardware
+  // key reaches it (client first, then the widget), without the gates a real
+  // key passes (popup menus, Tab, accelerators): the IME's Enter, Backspace
+  // and Delete. Client code: callers re-resolve what they hold.
+  void send_key(Session* s, uint32_t key, uint32_t mods)
+  {
+    uint32_t fw = s->_focused_widget;
+    if (fw == 0 || !s->_widgets.exists(fw)) return;
+    bool consumed = false;
+    if (s->_widgets[fw].emit_events) {
+      neui_event_t ev = {};
+      ev.type     = NEUI_EVENT_KEYDOWN;
+      ev.data.key = { { s->_widgets[fw].widget_id }, key, mods };
+      consumed = s->dispatch_event(&ev);
+    }
+    if (!consumed) s->handle_input_key(NEUI_EVENT_KEYDOWN, key, mods);
+    fw = s->_focused_widget;
+    if (fw == 0 || !s->_widgets.exists(fw) || !s->_widgets[fw].emit_events) return;
+    neui_event_t up = {};
+    up.type     = NEUI_EVENT_KEYUP;
+    up.data.key = { { s->_widgets[fw].widget_id }, key, mods };
+    s->dispatch_event(&up);
+  }
+
+  // A frame's focused text widget, as the IME sees it.
+  struct TextTarget
+  {
+    uint32_t     idx = 0, id = 0;
+    ImeFieldKind kind = ImeFieldKind::None;
+    bool overlay = false, readonly = false, password = false;
+  };
+
+  // Pointers into a text widget's editing state: INPUTBOX, MULTILINE, or a
+  // GRID's open cell editor (which has no composition: those stay null).
+  struct TextRefs
+  {
+    std::string*              text       = nullptr;
+    int*                      cursor     = nullptr;
+    int*                      anchor     = nullptr;
+    neui_detail::EditHistory* history    = nullptr;
+    bool*                     composing  = nullptr;
+    std::string*              comp_text  = nullptr;
+    int*                      comp_caret = nullptr;
+    neui_detail::EditState*   pre        = nullptr;
+    MultilineWidget*          ml         = nullptr;
+  };
+
+  bool text_refs(WidgetData& wd, TextRefs& r)
+  {
+    r = TextRefs{};
+    if (auto* ib = dynamic_cast<InputBoxWidget*>(&wd)) {
+      r.text = &ib->text; r.cursor = &ib->cursor_pos; r.anchor = &ib->sel_anchor;
+      r.history = &ib->history; r.composing = &ib->composing; r.comp_text = &ib->composition_text;
+      r.comp_caret = &ib->composition_caret; r.pre = &ib->composition_pre_state;
+      return true;
+    }
+    if (auto* ml = dynamic_cast<MultilineWidget*>(&wd)) {
+      r.text = &ml->text; r.cursor = &ml->cursor_pos; r.anchor = &ml->sel_anchor;
+      r.history = &ml->history; r.composing = &ml->composing; r.comp_text = &ml->composition_text;
+      r.comp_caret = &ml->composition_caret; r.pre = &ml->composition_pre_state; r.ml = ml;
+      return true;
+    }
+    if (auto* g = dynamic_cast<GridWidget*>(&wd)) {
+      if (!g->model.edit.active) return false;
+      auto& te = g->model.edit.te;
+      r.text = &te.text; r.cursor = &te.cursor; r.anchor = &te.sel_anchor;
+      r.history = &g->model.edit.history;
+      return true;
+    }
+    return false;
+  }
+
+  ImeWidgetState read_state(const TextRefs& r)
+  {
+    ImeWidgetState w;
+    w.text   = *r.text;
+    w.cursor = *r.cursor;
+    w.anchor = *r.anchor;
+    if (r.composing && *r.composing) {
+      w.composing  = true;
+      w.comp_text  = *r.comp_text;
+      w.comp_caret = *r.comp_caret;
+    }
+    return w;
+  }
+
+  bool find_text_target(AndroidFrame* f, TextTarget& t)
+  {
+    t = TextTarget{};
+    Session* s = f->session;
+    if (!s) return false;
+    const uint32_t fw = s->_focused_widget;
+    if (fw == 0 || !s->_widgets.exists(fw)) return false;
+    if (s->find_parent_native_handle(fw) != static_cast<void*>(f)) return false;
+    auto& wd = s->_widgets[fw];
+    TextRefs r;
+    if (!text_refs(wd, r)) return false;
+    t.idx      = fw;
+    t.id       = wd.widget_id;
+    t.kind     = r.ml ? ImeFieldKind::MultiLine : r.composing ? ImeFieldKind::SingleLine
+                                                              : ImeFieldKind::GridCell;
+    t.readonly = wd.attrs && wd.attrs->get_int(NEUI_ATTR_READONLY, 0) != 0;
+    t.password = wd.attrs && wd.attrs->get_int(NEUI_ATTR_PASSWORD, 0) != 0;
+    t.overlay  = r.composing != nullptr && !t.readonly;
+    return true;
+  }
+
+
+  // The widget `widget_id` commits its running composition (the overlay
+  // becomes text, one undo entry). No client code runs (on_composition only
+  // repaints). True when there was one.
+  bool ime_commit_on(Session* s, uint32_t widget_id)
+  {
+    const uint32_t idx = widget_id & 0xffffu;
+    if (!s || !s->_widgets.exists(idx) || s->_widgets[idx].widget_id != widget_id) return false;
+    auto& wd = s->_widgets[idx];
+    TextRefs r;
+    if (!text_refs(wd, r) || !r.composing || !*r.composing) return false;
+    const std::string comp = *r.comp_text;
+    if (g_ime_log)
+      __android_log_print(ANDROID_LOG_INFO, k_tag, "ime: widget %08x commits its composition (%zu bytes)",
+                          widget_id, comp.size());
+    if (!comp.empty())
+      wd.on_composition(WidgetData::COMP_RESULT, comp.c_str(), static_cast<int>(comp.size()), 0, nullptr);
+    wd.on_composition(WidgetData::COMP_END, nullptr, 0, 0, nullptr);
+    return true;
+  }
+
+  // Before neui input reaches a frame whose text widget is composing (a new
+  // touch, a click, a hardware key, the window losing the focus, the frame
+  // being disabled under a modal dialog): the composition is committed, as a
+  // native text field finishes it when the user taps elsewhere, and the IME
+  // is restarted so it forgets it too.
+  void ime_before_input(AndroidFrame* f)
+  {
+    if (f->ime_widget != 0 && ime_commit_on(f->session, f->ime_widget)) f->ime_restart = true;
+  }
+
+  void ime_publish(AndroidFrame* f, ImeChange change)
+  {
+    JNIEnv* e = env();
+    if (!e || !g_ime) return;
+    std::vector<uint16_t> u16;
+    int offs[4] = { f->ime_view.sel_anchor, f->ime_view.sel_cursor, f->ime_view.comp_start,
+                    f->ime_view.comp_end };
+    neui_detail::ime_utf8_to_utf16(f->ime_view.text, u16, offs, 4);
+    if (g_ime_log)
+      __android_log_print(ANDROID_LOG_INFO, k_tag,
+                          "ime: publish frame %d widget %08x epoch %u change %d sel %d,%d comp %d,%d",
+                          f->id, f->ime_widget, f->ime_epoch, static_cast<int>(change), offs[0], offs[1],
+                          offs[2], offs[3]);
+    static const jchar k_empty = 0;
+    jstring js = e->NewString(u16.empty() ? &k_empty : reinterpret_cast<const jchar*>(u16.data()),
+                              static_cast<jsize>(u16.size()));
+    if (jni_failed(e) || !js) return;
+    e->CallStaticVoidMethod(g_ime, m_ime_publish, static_cast<jint>(f->id),
+                            static_cast<jint>(f->ime_widget), static_cast<jint>(f->ime_epoch),
+                            static_cast<jint>(change), js, offs[0], offs[1], offs[2], offs[3],
+                            static_cast<jint>(f->ime_type), static_cast<jint>(f->ime_options));
+    jni_failed(e);
+    e->DeleteLocalRef(js);
+  }
+
+  void ime_keyboard(AndroidFrame* f, bool show)
+  {
+    f->ime_kb_up = show;
+    JNIEnv* e = env();
+    if (!e || !g_ime) return;
+    e->CallStaticVoidMethod(g_ime, m_ime_keyboard, static_cast<jint>(f->id), show ? JNI_TRUE : JNI_FALSE);
+    jni_failed(e);
+  }
+
+  // Whether a text widget's editing state is still `seen` (no copy made).
+  bool state_matches(const TextRefs& r, const ImeWidgetState& seen)
+  {
+    const bool composing = r.composing && *r.composing;
+    if (*r.cursor != seen.cursor || *r.anchor != seen.anchor || composing != seen.composing) return false;
+    if (composing && (*r.comp_caret != seen.comp_caret || *r.comp_text != seen.comp_text)) return false;
+    return *r.text == seen.text;
+  }
+
+  // A frame's text target against what the IME was told: a new epoch and a
+  // publish on any change; the soft keyboard up after a press on the target,
+  // down when the focus leaves text; the caret for the view's pan. No client
+  // code runs here (a composition is ended through on_composition only).
+  // Cheap when nothing changed (after every record, timer turn and paint):
+  // the widget's state is compared in place with the one last seen, the view
+  // is built and the caret measured only on a change (the caret also after a
+  // paint, which may have moved the widget).
+  void ime_sync_frame(AndroidFrame* f)
+  {
+    Session* s = f->session;
+    if (!s) return;
+    TextTarget t;
+    const bool has = find_text_target(f, t);
+    const uint32_t new_id = has ? t.id : 0u;
+    TextRefs r;
+    const bool refs = has && text_refs(s->_widgets[t.idx], r);
+    neui_detail::ImeEditorInfo info;
+    if (has) info = neui_detail::ime_editor_info(t.kind, t.readonly, t.password);
+    const bool unchanged = new_id == f->ime_widget && !f->ime_restart &&
+                           (!has || (refs && f->ime_seen_valid && state_matches(r, f->ime_seen) &&
+                                     info.input_type == f->ime_type && info.ime_options == f->ime_options));
+    if (!unchanged) {
+      // A composition left on the widget the focus left is committed there.
+      if (f->ime_widget != 0 && f->ime_widget != new_id) ime_commit_on(s, f->ime_widget);
+      ImeView cur;
+      if (refs) cur = neui_detail::ime_view_of(read_state(r));
+      ImeChange change = neui_detail::ime_classify(f->ime_widget, f->ime_view, new_id, cur);
+      if (refs && change != ImeChange::Target && r.composing && *r.composing &&
+          (change == ImeChange::Text || change == ImeChange::Selection)) {
+        // Changed from the neui side under a running composition (set_text,
+        // a programmatic caret move): the text it was composed against is
+        // gone (cancelled) or it is simply finished (committed).
+        if (change == ImeChange::Text) s->_widgets[t.idx].on_composition(WidgetData::COMP_END, nullptr, 0, 0, nullptr);
+        else                           ime_commit_on(s, t.id);
+        text_refs(s->_widgets[t.idx], r);
+        cur = neui_detail::ime_view_of(read_state(r));
+        change = ImeChange::Text;
+      }
+      if (change == ImeChange::None && has &&
+          (info.input_type != f->ime_type || info.ime_options != f->ime_options))
+        change = ImeChange::Target;   // read-only / password toggled: a new EditorInfo
+      if (f->ime_restart) {
+        f->ime_restart = false;
+        if (change == ImeChange::None || change == ImeChange::Selection) change = ImeChange::Text;
+      }
+      if (change != ImeChange::None) {
+        f->ime_widget  = new_id;
+        f->ime_view    = cur;
+        f->ime_overlay = has && t.overlay;
+        f->ime_type    = info.input_type;
+        f->ime_options = info.ime_options;
+        f->ime_epoch   = ++g_ime_epochs;
+        ime_publish(f, change);
+      }
+      f->ime_seen_valid = refs;
+      if (refs) f->ime_seen = read_state(r);
+      f->ime_caret_dirty = true;
+    }
+    // The soft keyboard: up when a touch or click landed on the target, down
+    // when the focus left text (or a field that takes no typing).
+    if (has && info.show_soft && f->ime_press == new_id && new_id != 0) ime_keyboard(f, true);
+    else if (f->ime_kb_up && (!has || !info.show_soft)) ime_keyboard(f, false);
+    f->ime_press = 0;
+    if (!f->ime_caret_dirty) return;
+    f->ime_caret_dirty = false;
+    // The caret, in px of the frame's view. A widget with no caret to report
+    // (the GRID's cell editor, a MULTILINE whose caret line is scrolled out)
+    // gives its top line, so the pan brings that up, not its whole height.
+    int caret[3] = { -1, -1, -1 };
+    if (has) {
+      auto& tw = s->_widgets[t.idx];
+      auto* backend = platform_get_backend();
+      auto* frame_wd = s->get_widget(f->widget_index);
+      const float top_line = static_cast<float>(tw.height < 24 ? tw.height : 24);
+      float lx = 0.0f, ly = 0.0f, lh = top_line;
+      if (!(backend && frame_wd && frame_wd->render_ctx &&
+            tw.caret_rect_local(backend, frame_wd->render_ctx, &lx, &ly, &lh))) {
+        lx = 0.0f; ly = 0.0f; lh = top_line;
+      }
+      const double d = f->density > 0.0f ? f->density : 1.0;
+      caret[0] = static_cast<int>(std::lround((tw.abs_x + lx) * d));
+      caret[1] = static_cast<int>(std::lround((tw.abs_y + ly) * d));
+      caret[2] = static_cast<int>(std::lround(lh * d));
+    }
+    if (caret[0] != f->ime_caret[0] || caret[1] != f->ime_caret[1] || caret[2] != f->ime_caret[2]) {
+      for (int k = 0; k < 3; ++k) f->ime_caret[k] = caret[k];
+      if (JNIEnv* e = env()) {
+        if (g_ime) {
+          e->CallStaticVoidMethod(g_ime, m_ime_caret, static_cast<jint>(f->id), caret[0], caret[1], caret[2]);
+          jni_failed(e);
+        }
+      }
+    }
+  }
+
+  void ime_sync_all()
+  {
+    for (auto& kv : frames()) ime_sync_frame(kv.second);
+  }
+
+  // A frame going: the IME forgets it, the keyboard it asked for goes.
+  void ime_forget(AndroidFrame* f)
+  {
+    if (f->ime_kb_up) ime_keyboard(f, false);
+    if (f->ime_widget == 0) return;
+    f->ime_widget = 0;
+    f->ime_view   = ImeView{};
+    f->ime_epoch  = ++g_ime_epochs;
+    ime_publish(f, ImeChange::Target);
+  }
+
+  // Runs `plan` on the target (index `idx`, id `widget_id`); false when it
+  // stopped early - the widget went, the focus moved (client code runs inside
+  // every KEYCHAR and key), or the widget refused a composition.
+  bool run_ime_plan(Session* s, uint32_t idx, uint32_t widget_id,
+                    const std::vector<neui_detail::ImeStep>& plan)
+  {
+    auto alive = [&]() {
+      return s->_widgets.exists(idx) && s->_widgets[idx].widget_id == widget_id &&
+             s->_focused_widget == idx;
+    };
+    for (const auto& st : plan) {
+      if (!alive()) return false;
+      WidgetData& wd = s->_widgets[idx];
+      TextRefs r;
+      if (!text_refs(wd, r)) return false;
+      switch (st.kind) {
+        case ImeStepKind::SetSel: {
+          const int a = neui_detail::ime_cp_floor(*r.text, st.a);
+          const int c = neui_detail::ime_cp_floor(*r.text, st.b);
+          if (a != *r.anchor || c != *r.cursor) {
+            *r.anchor = a;
+            *r.cursor = c;
+            if (r.history) r.history->reset_action();   // a caret move ends an undo run
+            s->invalidate_widget_rect(idx);
+          }
+          break;
+        }
+        case ImeStepKind::Chars: {
+          const auto* p = reinterpret_cast<const unsigned char*>(st.text.data());
+          size_t left = st.text.size();
+          while (left > 0) {
+            const uint32_t b = p[0];
+            size_t len = b < 0x80 ? 1 : (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3
+                       : (b & 0xF8) == 0xF0 ? 4 : 1;
+            if (len > left) len = left;
+            uint32_t cp = len == 1 ? b : (b & (0x7Fu >> len));
+            for (size_t k = 1; k < len; ++k) cp = (cp << 6) | (p[k] & 0x3Fu);
+            p += len;
+            left -= len;
+            if (!alive()) return false;
+            send_char(s, cp, 0);   // KEYCHAR: client code
+          }
+          break;
+        }
+        case ImeStepKind::Newline:   send_key(s, NEUI_KEY_RETURN, 0); break;
+        case ImeStepKind::Backspace: send_key(s, NEUI_KEY_BACK, 0);   break;
+        case ImeStepKind::Delete:    send_key(s, NEUI_KEY_DELETE, 0); break;
+        case ImeStepKind::SetCommitted:
+          *r.text = st.text;
+          *r.cursor = *r.anchor = neui_detail::ime_clamp(st.a, 0, static_cast<int>(r.text->size()));
+          if (r.ml) r.ml->mark_lines_dirty();
+          s->invalidate_widget_rect(idx);
+          break;
+        case ImeStepKind::CompStart:
+          if (!wd.on_composition(WidgetData::COMP_START, nullptr, 0, 0, nullptr)) return false;
+          break;
+        case ImeStepKind::SetPreState:
+          if (r.pre) *r.pre = neui_detail::EditState{ st.text, st.b, st.a };
+          break;
+        case ImeStepKind::CompUpdate:
+          wd.on_composition(WidgetData::COMP_UPDATE, st.text.c_str(), static_cast<int>(st.text.size()),
+                            st.a, nullptr);
+          break;
+        case ImeStepKind::CompResult:
+          wd.on_composition(WidgetData::COMP_RESULT, st.text.c_str(), static_cast<int>(st.text.size()),
+                            0, nullptr);
+          break;
+        case ImeStepKind::CompEnd:
+          wd.on_composition(WidgetData::COMP_END, nullptr, 0, 0, nullptr);
+          break;
+      }
+    }
+    return true;
+  }
+
+  // An EV_IME_EDIT record: the IME's edit of the mirror, as its new state
+  // (or the action key / a context-menu command). Applied only to the target
+  // and epoch it was made for; a widget that ends up elsewhere than the IME
+  // thinks resyncs it (a new epoch the mirror adopts).
+  void handle_ime_edit(AndroidFrame* f, const Record& r)
+  {
+    const int id = f->id;
+    Session* s = f->session;
+    const uint32_t wid = static_cast<uint32_t>(r.i[0]), ep = static_cast<uint32_t>(r.i[1]);
+    TextTarget t;
+    if (!find_text_target(f, t) || t.id != f->ime_widget ||
+        !neui_detail::ime_edit_current(f->ime_widget, f->ime_epoch, wid, ep)) {
+      // Made against text that changed under it. An edit that only means
+      // "at the caret" (a letter typed, Backspace) still applies there, on
+      // the same widget; the mirror is resynced by the next ime_sync, which
+      // sees text the IME was not told about. Anything else is dropped.
+      if (t.id != 0 && t.id == wid && t.id == f->ime_widget && r.i[2] == IME_EDIT_STATE) {
+        TextRefs refs;
+        if (text_refs(s->_widgets[t.idx], refs)) {
+          const ImeWidgetState w = read_state(refs);
+          const auto plan = neui_detail::ime_relative_plan(
+              static_cast<neui_detail::ImeRelKind>(r.i[7]), r.text2, r.i[8], r.i[9], w.cursor == w.anchor,
+              w.composing, t.kind == ImeFieldKind::MultiLine);
+          if (!plan.empty()) {
+            __android_log_print(ANDROID_LOG_INFO, k_tag,
+                                "ime: stale edit (epoch %u; now %u) applied at the caret", ep, f->ime_epoch);
+            run_ime_plan(s, t.idx, t.id, plan);   // client code; ime_sync resyncs the IME
+            return;
+          }
+        }
+      }
+      __android_log_print(ANDROID_LOG_INFO, k_tag,
+                          "ime: stale edit dropped (widget %08x epoch %u; target %08x epoch %u)",
+                          wid, ep, f->ime_widget, f->ime_epoch);
+      return;
+    }
+    const uint32_t idx = t.idx;
+    switch (r.i[2]) {
+      case IME_EDIT_ACTION:
+        // The action key of a single-line field: the widget's own Enter.
+        send_key(s, NEUI_KEY_RETURN, 0);
+        return;
+      case IME_EDIT_COMMAND: {
+        // Select all / cut / copy / paste from the IME's menu: the editing
+        // keys every text widget (the GRID editor too) knows.
+        uint32_t key = 0;
+        switch (static_cast<uint32_t>(r.i[3])) {
+          case NEUI_CMD_SELECT_ALL: key = NEUI_KEY_A; break;
+          case NEUI_CMD_CUT:        key = NEUI_KEY_X; break;
+          case NEUI_CMD_COPY:       key = NEUI_KEY_C; break;
+          case NEUI_CMD_PASTE:      key = NEUI_KEY_V; break;
+          default: return;
+        }
+        s->handle_input_key(NEUI_EVENT_KEYDOWN, key, NEUI_KMOD_CTRL);
+        if (s->_widgets.exists(idx)) s->invalidate_widget_rect(idx);
+        return;
+      }
+      case IME_EDIT_STATE:
+        break;
+      default:
+        return;
+    }
+    ImeView want;
+    want.text       = r.text;
+    want.sel_anchor = r.i[3];
+    want.sel_cursor = r.i[4];
+    want.comp_start = r.i[5];
+    want.comp_end   = r.i[6];
+    TextRefs refs;
+    if (!text_refs(s->_widgets[idx], refs)) return;
+    const auto plan = neui_detail::ime_plan(read_state(refs), want, t.overlay,
+                                            t.kind == ImeFieldKind::MultiLine);
+    // Client code runs inside (KEYCHARs, keys) and may run a nested loop (a
+    // modal dialog from a KEYCHAR handler) whose ime_sync publishes new
+    // epochs: then the IME's mirror is neui's from then on, not `want`.
+    const uint32_t epoch_before = f->ime_epoch;
+    const bool ran = run_ime_plan(s, idx, t.id, plan);
+    if (g_ime_log)
+      __android_log_print(ANDROID_LOG_INFO, k_tag, "ime: edit epoch %u: %zu steps%s (comp %d,%d)", ep,
+                          plan.size(), ran ? "" : ", stopped early", want.comp_start, want.comp_end);
+    if (!(f = find_frame(id))) return;
+    TextTarget now;
+    if (!find_text_target(f, now) || now.id != t.id) return;   // ime_sync sees the new target
+    if (f->ime_epoch != epoch_before) return;   // published meanwhile: ime_sync carries on from there
+    if (!text_refs(s->_widgets[now.idx], refs)) return;
+    const ImeView got = neui_detail::ime_view_of(read_state(refs));
+    if (neui_detail::ime_view_lands(got, want, t.overlay)) {
+      // As the IME has it, as far as the widget can show it (a composition's
+      // caret outside it is kept by the IME only): nothing to publish.
+      f->ime_view = got;
+      f->ime_seen = read_state(refs);
+      f->ime_seen_valid = true;
+      f->ime_caret_dirty = true;
+      return;
+    }
+    // The widget refused part of it (read-only, a newline in a single-line
+    // field, a client that filtered a character): the IME adopts neui's
+    // text in a new epoch; its edits in flight are dropped.
+    __android_log_print(ANDROID_LOG_INFO, k_tag, "ime: widget %08x differs from the IME's view: resync",
+                        t.id);
+    f->ime_view  = got;
+    f->ime_epoch = ++g_ime_epochs;
+    ime_publish(f, ImeChange::Text);
+  }
+
+  // EV_IME_INSET: the soft keyboard's height over the Activity's window,
+  // reported - not subtracted - as the bottom of safe_area_insets (the
+  // larger of it and the navigation bar), with METRICS_CHANGED. A DIALOG
+  // reports none: its window is the window manager's to place.
+  void apply_ime_inset()
+  {
+    std::vector<int> ids;
+    for (auto& kv : frames()) ids.push_back(kv.first);
+    for (int id : ids) {
+      AndroidFrame* f = find_frame(id);
+      if (!f || f->is_dialog || !f->target) continue;
+      const int b = neui_detail::android_px_to_dp_cover(g_ime_px, f->density);
+      if (b == f->ime_b) continue;
+      f->ime_b = b;
+      dispatch_metrics_changed(f);   // client code
+    }
   }
 
   // ---- Back ---------------------------------------------------------------------------
@@ -1933,8 +2537,13 @@ namespace
       if (kv.second->session == s && kv.second->os_focused) any = true;
     s->_os_focused = any;
     if (gained) {
+      // The window has the focus again: Android starts a new connection on
+      // its own. The IME hears neui's text in a new epoch, so nothing it
+      // remembers from before (or an old mirror) is taken for the truth.
+      if (f->ime_widget != 0) f->ime_restart = true;   // only with a text target to republish
       s->frame_activated(f->widget_index);
     } else {
+      ime_before_input(f);   // the IME leaves with the focus: its composition is committed
       // The window losing the focus takes its menus along, as an OS menu
       // closes when its window deactivates (Home, the notification shade, a
       // window of another app): a blocking popup_menu returns 0.
@@ -1948,7 +2557,7 @@ namespace
   bool is_input_record(int type)
   {
     return type == EV_TOUCH || type == EV_MOUSE || type == EV_HOVER || type == EV_SCROLL ||
-           type == EV_KEY;
+           type == EV_KEY || type == EV_IME_EDIT;
   }
 
   // `keep`: the flag of the nested loop draining (null at the top level).
@@ -2015,6 +2624,10 @@ namespace
           g_insets_px[3] = static_cast<int>(r.d);
           for_each_frame(apply_insets);
           break;
+        case EV_IME_INSET:
+          g_ime_px = static_cast<int>(r.a);
+          apply_ime_inset();
+          break;
         case EV_MSGBOX: {
           // r.frame is the box's token; a box nobody waits for any more (the
           // call gave up) is dropped.
@@ -2053,11 +2666,16 @@ namespace
             case EV_HOVER:  handle_hover(f, r);  break;
             case EV_SCROLL: handle_scroll(f, r); break;
             case EV_KEY:    handle_key(f, r);    break;
+            case EV_IME_EDIT: handle_ime_edit(f, r); break;
             default: break;
           }
           break;
         }
       }
+      // A record may have changed text from the neui side (a key, a click,
+      // a client handler): the IME hears of it before the next record is
+      // read, so an edit it made against the old text is recognised as stale.
+      ime_sync_all();
     }
   }
 
@@ -2075,6 +2693,7 @@ namespace
     if (over()) return;   // the last window closed / the modal ended: don't wait again
     service_timers();
     if (over()) return;
+    ime_sync_all();   // a timer handler may have changed text
     if (any_paint_pending()) request_vsync();
     if (!g_vsync_due) {
       int fd = 0, events = 0;
@@ -2088,6 +2707,7 @@ namespace
       g_vsync_due = false;
       flush_pending_paints();
       g_vsync_ns = 0;   // a paint outside a vsync (force_paint, pump_once) is "now"
+      ime_sync_all();   // the paint walk placed the widgets (the caret)
     }
   }
 
@@ -2129,7 +2749,9 @@ namespace
     if (left)   *left   = f->ins_l;
     if (top)    *top    = s->frame_top_inset(idx);
     if (right)  *right  = f->ins_r;
-    if (bottom) *bottom = f->ins_b;
+    // The soft keyboard, while it is up, is the bottom edge (it covers the
+    // navigation bar).
+    if (bottom) *bottom = f->ime_b > f->ins_b ? f->ime_b : f->ins_b;
     return true;
   }
 
@@ -2301,6 +2923,35 @@ namespace
       g_dialogs = nullptr;
       return false;
     }
+    // NeuiIme and NeuiClipboard (Stage 5), found here for the same reason.
+    jclass ic = e->FindClass("org/neui/NeuiIme");
+    jclass cc = ic ? e->FindClass("org/neui/NeuiClipboard") : nullptr;
+    if (!ic || !cc) {
+      jni_failed(e);
+      __android_log_print(ANDROID_LOG_ERROR, k_tag, "org.neui.NeuiIme / NeuiClipboard is missing");
+      g_bridge = nullptr;
+      g_dialogs = nullptr;
+      return false;
+    }
+    g_ime = static_cast<jclass>(e->NewGlobalRef(ic));
+    e->DeleteLocalRef(ic);
+    g_clip = static_cast<jclass>(e->NewGlobalRef(cc));
+    e->DeleteLocalRef(cc);
+    m_ime_publish  = e->GetStaticMethodID(g_ime, "publish", "(IIIILjava/lang/String;IIIIII)V");
+    m_ime_caret    = e->GetStaticMethodID(g_ime, "caret", "(IIII)V");
+    m_ime_keyboard = e->GetStaticMethodID(g_ime, "keyboard", "(IZ)V");
+    m_clip_set     = e->GetStaticMethodID(g_clip, "setClip", "(Ljava/lang/String;Ljava/lang/String;JJZ)Z");
+    m_clip_get     = e->GetStaticMethodID(g_clip, "getClip", "()[Ljava/lang/String;");
+    m_clip_has     = e->GetStaticMethodID(g_clip, "hasText", "()Z");
+    if (!m_ime_publish || !m_ime_caret || !m_ime_keyboard || !m_clip_set || !m_clip_get || !m_clip_has) {
+      jni_failed(e);
+      __android_log_print(ANDROID_LOG_ERROR, k_tag, "org.neui.NeuiIme / NeuiClipboard is missing a method");
+      g_bridge = nullptr;
+      g_dialogs = nullptr;
+      g_ime = nullptr;
+      g_clip = nullptr;
+      return false;
+    }
     std::lock_guard<std::mutex> lock(queue_mutex());
     ensure_pipe_locked();
     return true;
@@ -2337,6 +2988,27 @@ namespace
     push_record(r);
   }
 
+  // The UI thread (NeuiBridge.nativePostIme): an IME edit of the mirror,
+  // its text already UTF-8 and its offsets bytes (android_main.cpp converts).
+  void android_post_ime(int frame, uint32_t widget, uint32_t epoch, int kind, std::string&& text,
+                        const int32_t offs[4], int rel, std::string&& rel_text, int rel_before,
+                        int rel_after)
+  {
+    Record r;
+    r.type  = EV_IME_EDIT;
+    r.frame = frame;
+    r.i[0] = static_cast<int32_t>(widget);
+    r.i[1] = static_cast<int32_t>(epoch);
+    r.i[2] = kind;
+    for (int k = 0; k < 4; ++k) r.i[3 + k] = offs[k];
+    r.i[7] = rel;
+    r.i[8] = rel_before;
+    r.i[9] = rel_after;
+    r.text  = std::move(text);
+    r.text2 = std::move(rel_text);
+    push_record(r);
+  }
+
   void android_main_returned(int code)
   {
     JNIEnv* e = env();
@@ -2365,6 +3037,7 @@ namespace
     // ALLOW_NON_CALLBACKS above is what permits that (Stage 0, item 6).
     if (g_looper && g_pipe[0] >= 0)
       ALooper_addFd(g_looper, g_pipe[0], IDENT_WAKE, ALOOPER_EVENT_INPUT, nullptr, nullptr);
+    if (const char* v = getenv("NEUI_ANDROID_IME_LOG")) g_ime_log = v[0] == '1';
     neui_detail::metrics_add_measure_seam(&metrics_measure_android);
     neui_detail::metrics_add_safe_area_seam(&metrics_safe_area_android);
     if (JNIEnv* e = env()) {
@@ -2538,6 +3211,7 @@ namespace
     g_vsync_due = false;
     g_vsync_ns = 0;   // not paced by a vsync: "now"
     flush_pending_paints();
+    ime_sync_all();
     return !g_quit;
   }
 
@@ -2636,14 +3310,180 @@ namespace
     neui_detail::free_image_bgra8_stb(pixels);
   }
 
-  // ---- Clipboard: Stage 5 (ClipboardManager) -----------------------------------------
-  bool platform_clipboard_set_text(const char* /*utf8*/, uint32_t /*length*/) { return false; }
-  int  platform_clipboard_get_text(char* /*buf*/, int /*buflen*/)             { return 0;     }
-  bool platform_clipboard_has_text()                                          { return false; }
+  // ---- Clipboard: ClipboardManager (org.neui.NeuiClipboard) --------------------------
+  // From the neui thread (plans decision 7). ClipData carries plain text and
+  // HTML; every other format of a written item (text/uri-list, a custom MIME)
+  // is kept in-process under the serial number the clip carries in its
+  // ClipDescription extras, and read back whole while that clip is still the
+  // system's (hosts/shared/android/clipboard_android.h). Android 10+ refuses
+  // a read while the app's window has no input focus: that reads as empty.
+  // No PRIMARY selection on Android.
+
+  namespace
+  {
+    struct OwnClip
+    {
+      int64_t serial = 0;
+      neui_detail::DataItem item;
+    };
+    OwnClip& own_clip() { static auto* c = new OwnClip(); return *c; }   // immortal, as frames()
+    int64_t g_clip_serial = 0;
+    // Drawn once per process: the serial alone counts from 1 in every neui
+    // app (clipboard_android.h, android_clip_is_ours).
+    int64_t clip_nonce()
+    {
+      static int64_t n = 0;
+      while (n == 0) {
+        std::random_device rd;
+        n = (static_cast<int64_t>(rd()) << 32) ^ static_cast<int64_t>(rd());
+      }
+      return n;
+    }
+
+    // `len` bytes of UTF-8 as a Java string - embedded NULs included (the
+    // backend's new_jstring stops at the first).
+    jstring jstring_of(JNIEnv* e, const std::string& utf8)
+    {
+      std::vector<uint16_t> u;
+      neui_detail::ime_utf8_to_utf16(utf8, u, nullptr, 0);
+      static const jchar k_empty = 0;
+      jstring js = e->NewString(u.empty() ? &k_empty : reinterpret_cast<const jchar*>(u.data()),
+                                static_cast<jsize>(u.size()));
+      if (jni_failed(e)) return nullptr;
+      return js;
+    }
+
+    // A copy from a field marked NEUI_ATTR_PASSWORD (the focused text widget
+    // of any frame): the clip is flagged sensitive (API 33+), so the system's
+    // clipboard preview does not show it.
+    bool copying_from_password()
+    {
+      for (auto& kv : frames()) {
+        Session* s = kv.second->session;
+        if (!s) continue;
+        const uint32_t fw = s->_focused_widget;
+        if (fw == 0 || !s->_widgets.exists(fw)) continue;
+        auto& wd = s->_widgets[fw];
+        if (wd.is_text_input() && wd.attrs && wd.attrs->get_int(NEUI_ATTR_PASSWORD, 0) != 0) return true;
+      }
+      return false;
+    }
+
+    std::string utf8_of(JNIEnv* e, jstring js)
+    {
+      std::string out;
+      if (!js) return out;
+      const jsize n = e->GetStringLength(js);
+      std::vector<uint16_t> u(static_cast<size_t>(n));
+      if (n > 0) e->GetStringRegion(js, 0, n, reinterpret_cast<jchar*>(u.data()));
+      neui_detail::ime_utf16_to_utf8(u.data(), static_cast<int>(n), out, nullptr, 0);
+      return out;
+    }
+
+    // The system clip: its text (or the text of its HTML), its HTML, and the
+    // serial neui wrote into it (0 = another app's). False = no clip, or the
+    // read was refused.
+    struct ClipIn { bool has_text = false, has_html = false; std::string text, html; int64_t serial = 0, nonce = 0; };
+
+    bool clip_read(ClipIn& in)
+    {
+      JNIEnv* e = env();
+      if (!e || !g_clip) return false;
+      auto arr = static_cast<jobjectArray>(e->CallStaticObjectMethod(g_clip, m_clip_get));
+      if (jni_failed(e) || !arr) return false;
+      const jsize n = e->GetArrayLength(arr);
+      auto at = [&](jsize i, std::string& out) {
+        if (i >= n) return false;
+        auto js = static_cast<jstring>(e->GetObjectArrayElement(arr, i));
+        if (!js) return false;
+        out = utf8_of(e, js);
+        e->DeleteLocalRef(js);
+        return true;
+      };
+      in.has_text = at(0, in.text);
+      in.has_html = at(1, in.html);
+      std::string serial, nonce;
+      if (at(2, serial)) in.serial = std::strtoll(serial.c_str(), nullptr, 10);
+      if (at(3, nonce)) in.nonce = std::strtoll(nonce.c_str(), nullptr, 10);
+      e->DeleteLocalRef(arr);
+      return in.has_text || in.has_html;
+    }
+
+    bool clip_write(const neui_detail::DataItem& item)
+    {
+      JNIEnv* e = env();
+      if (!e || !g_clip) return false;
+      const auto o = neui_detail::android_clip_out(item);
+      if (!o.has_text && !o.has_html && !o.others) return false;
+      const int64_t serial = ++g_clip_serial;
+      // No text (an HTML-only item): null, and the Java side derives a plain
+      // text from the HTML, so another app does not paste "".
+      jstring jt = o.has_text ? jstring_of(e, o.text) : nullptr;
+      jstring jh = o.has_html ? jstring_of(e, o.html) : nullptr;
+      const jboolean ok = e->CallStaticBooleanMethod(g_clip, m_clip_set, jt, jh, static_cast<jlong>(serial),
+                                                     static_cast<jlong>(clip_nonce()),
+                                                     copying_from_password() ? JNI_TRUE : JNI_FALSE);
+      const bool written = !jni_failed(e) && ok == JNI_TRUE;
+      if (jt) e->DeleteLocalRef(jt);
+      if (jh) e->DeleteLocalRef(jh);
+      if (written) {
+        own_clip().serial = serial;
+        own_clip().item = neui_detail::DataItem{};
+        item.for_each_format([&](const std::string& mime, const std::vector<uint8_t>& bytes) {
+          own_clip().item.set_format(mime, bytes.data(), static_cast<uint32_t>(bytes.size()));
+        });
+      }
+      return written;
+    }
+  }
+
+  bool platform_clipboard_set_text(const char* utf8, uint32_t length)
+  {
+    neui_detail::DataItem it;
+    it.set_format(NEUI_MIME_TEXT, utf8 ? utf8 : "", utf8 ? length : 0u);
+    return clip_write(it);
+  }
+
+  int platform_clipboard_get_text(char* buf, int buflen)
+  {
+    ClipIn in;
+    if (!clip_read(in) || !in.has_text) return neui_detail::android_clip_copy_text(nullptr, 0, buf, buflen);
+    return neui_detail::android_clip_copy_text(in.text.data(), in.text.size(), buf, buflen);
+  }
+
+  bool platform_clipboard_has_text()
+  {
+    JNIEnv* e = env();
+    if (!e || !g_clip) return false;
+    const jboolean b = e->CallStaticBooleanMethod(g_clip, m_clip_has);
+    return !jni_failed(e) && b == JNI_TRUE;
+  }
+
   void platform_clipboard_set_primary(const char* /*u*/, uint32_t /*l*/)      {}
   int  platform_clipboard_get_primary(char* /*b*/, int /*n*/)                 { return 0; }
-  bool platform_clipboard_write_item(const neui_detail::DataItem& /*item*/)   { return false; }
-  bool platform_clipboard_read_item(neui_detail::DataItem& /*item*/)          { return false; }
+
+  bool platform_clipboard_write_item(const neui_detail::DataItem& item)
+  {
+    return clip_write(item);
+  }
+
+  bool platform_clipboard_read_item(neui_detail::DataItem& item)
+  {
+    ClipIn in;
+    if (!clip_read(in)) return false;
+    if (neui_detail::android_clip_is_ours(own_clip().serial, clip_nonce(), in.serial, in.nonce)) {
+      // Our own clip: every format it was written with.
+      bool any = false;
+      own_clip().item.for_each_format([&](const std::string& mime, const std::vector<uint8_t>& bytes) {
+        item.set_format(mime, bytes.data(), static_cast<uint32_t>(bytes.size()));
+        any = true;
+      });
+      if (any) return true;
+    }
+    if (in.has_text) item.set_format(NEUI_MIME_TEXT, in.text.data(), static_cast<uint32_t>(in.text.size()));
+    if (in.has_html) item.set_format(NEUI_MIME_HTML, in.html.data(), static_cast<uint32_t>(in.html.size()));
+    return in.has_text || in.has_html;
+  }
 
   // ---- Drag and drop: Stage 7 -------------------------------------------------------
   bool platform_dnd_register_window(void* /*native_handle*/, void* /*session_ptr*/,

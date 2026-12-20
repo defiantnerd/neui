@@ -52,6 +52,7 @@ namespace
     // from the button's CLICK / the Save item - the frame goes away inside
     // the dispatch that delivered it (tests/android/close_from_handler.sh).
     bool                 close_click = false, close_menu = false;
+    char                 last_text[128] = { 0 };   // the text field's, as last logged
   };
   App g;
 
@@ -201,8 +202,17 @@ namespace
         }
         return false;
       case NEUI_EVENT_TIMER:
-        if (ev->data.timer.timer_id == g.timer)
+        if (ev->data.timer.timer_id == g.timer) {
           __android_log_print(ANDROID_LOG_INFO, k_tag, "TICK %d", ++g.ticks);
+          // The text field's text when it changed: an input method types a
+          // character as a commit (Stage 5), which brings no KEYUP to log at.
+          char text[128] = { 0 };
+          g.widgets->get_text(g.sess, g.input, text, sizeof text);
+          if (std::strcmp(text, g.last_text) != 0) {
+            std::snprintf(g.last_text, sizeof g.last_text, "%s", text);
+            __android_log_print(ANDROID_LOG_INFO, k_tag, "TEXT [%s]", text);
+          }
+        }
         return true;
       case NEUI_EVENT_APP_QUIT:
         // The first close request (Back) is vetoed, the second allowed.

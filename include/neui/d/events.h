@@ -248,6 +248,22 @@ extern "C" {
   // the change - see "Modifier keys" in d/keys.h. (The NEUI_MK_* of the mouse
   // events are the physical keys; modifiers here are the NEUI_KMOD_* roles - the
   // table at NEUI_MK_* above lines them up.)
+  //
+  // Text fields and input methods. In the xpl host a KEYUP goes to the widget
+  // focused when the key is released (after a Tab, the next one). On Android
+  // a focused INPUTBOX / MULTILINE / GRID cell editor is the input method's
+  // editor, and Android hands hardware keys to the input method first: a
+  // printable key it types itself (Gboard does) arrives as a KEYCHAR with no
+  // KEYDOWN / KEYUP, as text from a soft keyboard does everywhere. Ctrl / Meta
+  // chords, Tab, Escape and F-keys bypass the input method (unless it is
+  // composing), so they reach neui; Back is the system's and first closes the
+  // soft keyboard. A KEYDOWN neui delivered gets exactly one KEYUP: at the
+  // release, or earlier - when its window loses the focus, or when its frame
+  // is blocked by a modal dialog or a message box (also one its own KEYDOWN
+  // handler opened), or the app pauses. On the desktop hosts every hardware key
+  // is a KEYDOWN (+ KEYCHAR) + KEYUP; the web host turns text that comes with
+  // no key (a virtual keyboard, the emoji picker) into KEYCHARs too
+  // (docs/host-web.md).
   typedef struct neui_event_key
   {
     neui_widget_t widget;

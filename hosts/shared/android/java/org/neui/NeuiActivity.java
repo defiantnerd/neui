@@ -84,13 +84,20 @@ public class NeuiActivity extends Activity {
     root.setBackgroundColor(Color.BLACK);
     root.setOnApplyWindowInsetsListener((v, insets) -> {
       postInsets(insets);
+      postIme(insets);
       return insets;
     });
     view = new NeuiSurfaceView(this, NeuiBridge.target());
+    view.pans = true;
+    NeuiClipboard.init(getApplicationContext());
     root.addView(view, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                                                     ViewGroup.LayoutParams.MATCH_PARENT));
     setContentView(root);
     edgeToEdge();   // after setContentView: the insets controller needs the decor view
+    // The soft keyboard's height arrives as an inset (the window does not
+    // resize: it is edge to edge); the view pans, the frame keeps its size.
+    getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                                 | WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED);
     // Published only now: the neui thread may bind a frame to it at once.
     instances.add(this);
     NeuiBridge.activity = this;
@@ -191,6 +198,51 @@ public class NeuiActivity extends Activity {
     NeuiBridge.post(NeuiBridge.EV_INSETS, 0, l, t, r, b);
   }
 
+  // The soft keyboard's height over the window (EV_IME_INSET), and the
+  // view's pan. API 29 has no ime() type: the system-window inset above the
+  // stable one is the keyboard there.
+  @SuppressWarnings("deprecation")
+  private void postIme(WindowInsets insets) {
+    int ime;
+    if (Build.VERSION.SDK_INT >= 30) {
+      ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
+    } else {
+      ime = Math.max(0, insets.getSystemWindowInsetBottom() - insets.getStableInsetBottom());
+    }
+    if (view != null && view.imeBottom != ime) {
+      view.imeBottom = ime;
+      view.updatePan();
+    }
+    NeuiBridge.post(NeuiBridge.EV_IME_INSET, 0, ime, 0, 0, 0);
+  }
+
+  NeuiSurfaceView surfaceView() { return view; }
+
+  // A band over the status bar while the view is panned up (the soft
+  // keyboard): the frame's content slid up would otherwise draw under the
+  // status bar. The colour is neui's default frame background for the night
+  // mode (a client that paints its own background differs). It takes no
+  // touches: they go on to the view below.
+  private View shade;
+
+  void panShade(int heightPx) {
+    if (heightPx <= 0) {
+      if (shade != null) shade.setVisibility(View.GONE);
+      return;
+    }
+    if (shade == null) {
+      shade = new View(this);
+      ((ViewGroup) view.getParent()).addView(shade, new FrameLayout.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT, heightPx));
+    }
+    boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                    == Configuration.UI_MODE_NIGHT_YES;
+    shade.setBackgroundColor(night ? 0xFF202020 : 0xFFF3F3F3);
+    ViewGroup.LayoutParams lp = shade.getLayoutParams();
+    if (lp.height != heightPx) { lp.height = heightPx; shade.setLayoutParams(lp); }
+    shade.setVisibility(View.VISIBLE);
+  }
+
   void setPointerIconType(int type) {
     if (view != null) view.setPointerIconType(type);
   }
@@ -254,6 +306,49 @@ public class NeuiActivity extends Activity {
    * bound (0: before the first, after the last): nobody would get it, so
    * Android keeps it.
    */
+  // Keys whose press was forwarded, and to which frame (UI thread only).
+  private static final android.util.SparseIntArray keysDown = new android.util.SparseIntArray();
+
+  /**
+   * Whether a key goes to neui before the input method (a text field's view,
+   * NeuiSurfaceView.dispatchKeyEventPreIme). Android hands keys to the IME
+   * first, and an IME may keep any: Gboard turns Ctrl+Z into a deleted
+   * character and keeps some releases. So, while no composition runs, the
+   * keys that are never text go to neui first - Ctrl / Meta chords and those
+   * modifiers on their own, Tab, Escape, F1-F12 - and the release of a key
+   * whose press neui was given always does. Printable, navigation and
+   * editing keys stay IME-first (an IME may compose from them, and a
+   * Backspace taken early would overtake a letter still with the IME).
+   * A chord pressed within the IME's round trip of a letter (a few ms) can
+   * reach neui before that letter: the letter then lands as a stale edit
+   * typed at the caret (ime_relative_plan), after the chord.
+   */
+  static boolean takesBeforeIme(KeyEvent e, boolean composing) {
+    final int code = e.getKeyCode(), action = e.getAction();
+    if (action == KeyEvent.ACTION_UP) return keysDown.indexOfKey(code) >= 0;
+    if (action != KeyEvent.ACTION_DOWN || composing) return false;
+    if ((e.getMetaState() & (KeyEvent.META_CTRL_ON | KeyEvent.META_META_ON)) != 0) return true;
+    switch (code) {
+      case KeyEvent.KEYCODE_CTRL_LEFT: case KeyEvent.KEYCODE_CTRL_RIGHT:
+      case KeyEvent.KEYCODE_META_LEFT: case KeyEvent.KEYCODE_META_RIGHT:
+      case KeyEvent.KEYCODE_TAB: case KeyEvent.KEYCODE_ESCAPE:
+        return true;
+      default:
+        return code >= KeyEvent.KEYCODE_F1 && code <= KeyEvent.KEYCODE_F12;
+    }
+  }
+
+  /** The window of `frame` lost the focus: keys still down there are released (KEYUP). */
+  static void releaseKeys(int frame) {
+    for (int i = keysDown.size() - 1; i >= 0; --i) {
+      if (keysDown.valueAt(i) != frame) continue;
+      final int code = keysDown.keyAt(i);
+      keysDown.removeAt(i);
+      NeuiBridge.postInput(NeuiBridge.EV_KEY, frame, KeyEvent.ACTION_UP, code, 0, 0, 0, 0,
+                           android.os.SystemClock.uptimeMillis(), 0, 0, 0, 0);
+    }
+  }
+
   static boolean forwardKey(KeyEvent e, int frame) {
     final int code = e.getKeyCode(), action = e.getAction();
     if (code == KeyEvent.KEYCODE_BACK
@@ -263,6 +358,29 @@ public class NeuiActivity extends Activity {
     final int unicode = e.getUnicodeChar(meta);
     if (frame == 0 || !NeuiBridge.started || !NeuiBridge.nativeKeyWanted(meta, code, unicode))
       return false;
+    // A release whose press neui never saw (an input method took the press
+    // and committed its character as text) is not forwarded: neui would hear
+    // a KEYUP with no KEYDOWN. Taken all the same, as its press was.
+    // Pairs stay whole both ways: a press neui already holds (its release
+    // went missing) gets its KEYUP first; a release of a press neui never got
+    // is taken but not forwarded.
+    if (action == KeyEvent.ACTION_DOWN) {
+      final int was = keysDown.get(code, 0);
+      // A typematic repeat of a key released already (synthetically, when
+      // its window lost the focus) must not start a second press: its real
+      // release would be a second KEYUP.
+      if (was == 0 && e.getRepeatCount() > 0) return true;
+      if (was != 0 && e.getRepeatCount() == 0) {
+        NeuiBridge.postInput(NeuiBridge.EV_KEY, was, KeyEvent.ACTION_UP, code, 0, 0, 0, 0,
+                             e.getEventTime(), 0, 0, 0, 0);
+      }
+      keysDown.put(code, frame);
+    } else {
+      final int was = keysDown.get(code, 0);
+      if (was == 0) return true;
+      keysDown.delete(code);
+      frame = was;   // the release goes where its press went
+    }
     NeuiBridge.postInput(NeuiBridge.EV_KEY, frame, action, code, e.getRepeatCount(), unicode,
                          meta, 0, e.getEventTime(), 0, 0, 0, 0);
     return true;
@@ -351,6 +469,7 @@ public class NeuiActivity extends Activity {
   @Override public void onWindowFocusChanged(boolean hasFocus) {
     super.onWindowFocusChanged(hasFocus);
     int frame = view.target.frameId;   // volatile: the UI thread never waits on the frame lock
+    if (frame != 0 && !hasFocus) releaseKeys(frame);
     if (frame != 0) NeuiBridge.post(NeuiBridge.EV_FOCUS, frame, hasFocus ? 1 : 0, 0, 0, 0);
   }
 

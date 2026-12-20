@@ -17,6 +17,7 @@
 
 #include "../../backends/hwui/hwui_backend.h"
 #include "../shared/android/dialog_android.h"
+#include "../shared/android/ime_android.h"
 #include "../shared/android/input_android.h"
 
 // The client's main, called on the neui thread.
@@ -31,6 +32,9 @@ namespace xpl_host
   void android_post_input(int type, int frame, const int32_t i[6], int64_t t,
                           float a, float b, float c, float d);
   void android_main_returned(int code);
+  void android_post_ime(int frame, uint32_t widget, uint32_t epoch, int kind, std::string&& text,
+                        const int32_t offs[4], int rel, std::string&& rel_text, int rel_before,
+                        int rel_after);
 }
 
 namespace
@@ -95,6 +99,34 @@ namespace
     xpl_host::android_post_input(type, frame, i, t, a, b, c, d);
   }
 
+  // UI thread, from NeuiInputConnection: an IME edit of the mirror. Its text
+  // and offsets (UTF-16 units) become UTF-8 and bytes here, in the one tested
+  // place (hosts/shared/android/ime_android.h); the record only queues.
+  std::string utf8_of(JNIEnv* env, jstring s, std::vector<uint16_t>& u, int* offs, int count)
+  {
+    const jsize n = s ? env->GetStringLength(s) : 0;
+    u.resize(static_cast<size_t>(n));
+    if (n > 0) env->GetStringRegion(s, 0, n, reinterpret_cast<jchar*>(u.data()));
+    std::string out;
+    neui_detail::ime_utf16_to_utf8(u.data(), static_cast<int>(n), out, offs, count);
+    return out;
+  }
+
+  void JNICALL native_post_ime(JNIEnv* env, jclass, jint frame, jint widget, jint epoch, jint kind,
+                               jstring text, jint sel_a, jint sel_c, jint comp_s, jint comp_e,
+                               jint rel, jstring rel_text, jint rel_before, jint rel_after)
+  {
+    std::vector<uint16_t> u;
+    int32_t offs[4] = { sel_a, sel_c, comp_s, comp_e };
+    int conv[4] = { sel_a, sel_c, comp_s, comp_e };
+    std::string utf8 = utf8_of(env, text, u, conv, 4);
+    // Only a state's ints are offsets (an action / a command carries its id).
+    if (kind == 1) for (int k = 0; k < 4; ++k) offs[k] = conv[k];
+    std::string rel8 = utf8_of(env, rel_text, u, nullptr, 0);
+    xpl_host::android_post_ime(frame, static_cast<uint32_t>(widget), static_cast<uint32_t>(epoch), kind,
+                               std::move(utf8), offs, rel, std::move(rel8), rel_before, rel_after);
+  }
+
   // UI thread, inside Activity.dispatchKeyEvent: a pure function, no neui state.
   jboolean JNICALL native_key_wanted(JNIEnv*, jclass, jint meta, jint keycode, jint unicode)
   {
@@ -132,6 +164,8 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*)
     { "nativePostInput", "(IIIIIIIIJFFFF)V",    reinterpret_cast<void*>(native_post_input) },
     { "nativeKeyWanted", "(III)Z",              reinterpret_cast<void*>(native_key_wanted) },
     { "nativeDialogSize", "(IIFII)[I",          reinterpret_cast<void*>(native_dialog_size) },
+    { "nativePostIme",   "(IIIILjava/lang/String;IIIIILjava/lang/String;II)V",
+                         reinterpret_cast<void*>(native_post_ime) },
   };
   if (env->RegisterNatives(bridge, methods, sizeof methods / sizeof methods[0]) != JNI_OK)
     return JNI_ERR;

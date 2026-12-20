@@ -159,8 +159,14 @@ quit_case() {   # name, with_box (0/1)
     wait_log '^MSGBOX 0' 5; check $? "$name: the open box returns 0"
   fi
   wait_log '^QUITBOX asking' 5;     check $? "$name: APP_QUIT's handler asks a message box"
-  local n
-  n=$(logs | grep -c '^MSGBOX 0')
+  # Waited for, not counted once: the handler's box returns 0 right after
+  # QUITBOX is logged, and a count read in between saw one line too few.
+  local n=0 i=0
+  while [ "$i" -lt 50 ]; do
+    n=$(logs | grep -c '^MSGBOX 0')
+    [ "$n" -ge $((1 + with_box)) ] && break
+    sleep 0.1; i=$((i + 1))
+  done
   [ "$n" -ge $((1 + with_box)) ]; check $? "$name: that box returns 0 at once ($n x MSGBOX 0)"
   wait_log '^RUN RETURNED' 5;       check $? "$name: run() returned"
   wait_log 'main\(\) returned 0' 5; check $? "$name: main() returned 0"

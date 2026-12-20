@@ -43,6 +43,7 @@ public final class NeuiBridge {
   static final int EV_STOP = 10;         // the Activity is no longer visible (onStop)
   static final int EV_START = 11;        // visible again (onStart)
   static final int EV_MSGBOX = 12;       // frame = the box's token, a = the NEUI_ID_* pressed (0 = none)
+  static final int EV_IME_INSET = 13;    // a = the soft keyboard's height over the window, px (0 = none)
   // Input, through nativePostInput (frame = the target's frame id; x, y in px
   // of the surface; t = the event's own time, SystemClock.uptimeMillis base).
   static final int EV_TOUCH = 20;        // i0 action, i1 pointer id, i2 tool, i3 buttons, i4 meta, i5 new stream
@@ -69,6 +70,18 @@ public final class NeuiBridge {
    * nativeKeyWanted: safe on the UI thread.
    */
   static native int[] nativeDialogSize(int wDp, int hDp, float density, int availW, int availH);
+  /**
+   * An IME edit of a text widget's mirror (NeuiInputConnection): kind 1 = its
+   * new state (text, selection anchor / cursor, composing start / end in
+   * UTF-16 units, -1 = none), 2 = the action key (a = the action id), 3 = a
+   * context-menu command (a = NEUI_CMD_*). A state also says what the edit
+   * meant relative to the caret (rel = NeuiInputConnection.REL_*: the text
+   * typed, or the code points deleted before / after), for an edit the neui
+   * side finds stale. Converted to UTF-8 and queued.
+   */
+  static native void nativePostIme(int frame, int widget, int epoch, int kind, String text,
+                                   int a, int c, int compStart, int compEnd,
+                                   int rel, String relText, int relBefore, int relAfter);
 
   static final Handler ui = new Handler(Looper.getMainLooper());
   /** The newest Activity instance that is not destroyed; null between instances. */
@@ -89,6 +102,13 @@ public final class NeuiBridge {
 
   static void post(int type, int frame, float a, float b, float c, float d) {
     if (started) nativePost(type, frame, a, b, c, d);
+  }
+
+  static void postIme(int frame, int widget, int epoch, int kind, String text, int a, int c,
+                      int compStart, int compEnd, int rel, String relText, int relBefore, int relAfter) {
+    if (started)
+      nativePostIme(frame, widget, epoch, kind, text, a, c, compStart, compEnd, rel, relText, relBefore,
+                    relAfter);
   }
 
   static void postInput(int type, int frame, int i0, int i1, int i2, int i3, int i4, int i5,
