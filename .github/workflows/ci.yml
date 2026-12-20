@@ -4,7 +4,8 @@ name: CI
 #   - Linux   : crossplatform host + Cairo/X11 backend (GCC)
 #   - macOS   : native AppKit host + CoreGraphics backend (AppleClang, Xcode)
 #   - Windows : native Win32 host + Direct2D backend (MSVC)
-# plus the iOS simulator and the web (Emscripten, unit suite under node).
+# plus the iOS simulator, the web (Emscripten, unit suite under node) and
+# Android (NDK, unit suite on an emulator).
 # Each job configures, builds Debug, and runs the ctest suite. The build is
 # warning-clean by design (the project turns warnings up but not into errors),
 # so this guards against compile breaks and test regressions on every host.
@@ -199,3 +200,60 @@ jobs:
           # e.g. "neui_test: 231 test cases (231 passed, 0 failed); 1310 checks (0 failed)"
           grep -Eq 'test cases \([0-9]+ passed, 0 failed\); [0-9]+ checks \(0 failed\)' sim-out.txt
           echo "iOS unit tests passed."
+
+  # Android (plans/android-host.md): the whole tree built with the NDK for
+  # x86_64 (the emulator on a CI runner is hardware-accelerated by KVM only for
+  # the host's own architecture), then the unit suite run on an emulator. The
+  # top-level CMakeLists.txt makes tests/android/adb_run.sh the ctest emulator,
+  # so ctest pushes each test binary to the device and runs it there. The NDK is
+  # pinned to the one the Stage 0 spikes were measured with; the runner's SDK
+  # preinstalls others, so it is installed when missing.
+  android:
+    name: Android (NDK · x86_64 emulator)
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: 30.0.16248370
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install the pinned NDK
+        run: |
+          if [ ! -d "$ANDROID_HOME/ndk/$NDK_VERSION" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION"
+          fi
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      # Minimum API 29: the oldest platform neui supports is also the one the
+      # unit suite runs on below.
+      - name: Configure
+        run: >
+          cmake -B build-android
+          -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
+          -DCMAKE_BUILD_TYPE=Debug
+          -DANDROID_ABI=x86_64
+          -DANDROID_PLATFORM=android-29
+          -DANDROID_STL=c++_static
+          -DNEUI_WERROR=ON
+
+      - name: Build
+        run: cmake --build build-android --parallel "$(nproc)"
+
+      # /dev/kvm is on the hosted runners but not open to the runner user; the
+      # emulator needs it to run x86_64 at a usable speed.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # Each line of `script` is its own shell command, so it stays one line.
+      # A plain (non-Google-APIs) image: the unit suite is a command-line
+      # binary, nothing here needs Play services.
+      - name: Test (emulator)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 29
+          arch: x86_64
+          target: default
+          script: ctest --test-dir build-android --output-on-failure

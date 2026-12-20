@@ -100,6 +100,19 @@ elseif(EMSCRIPTEN)
     target_link_options(neui-xplhost INTERFACE "-sASYNCIFY"
       "-sASYNCIFY_STACK_SIZE=${NEUI_WEB_ASYNCIFY_STACK}")
   endif()
+elseif(ANDROID)
+  # Android (plans/android-host.md). MUST come before the UNIX branch: the
+  # NDK toolchain sets UNIX too. Stage 1: the platform layer is a stub over
+  # the null backend, so the tree configures, builds and runs its Tier-1
+  # tests on Android; the HWUI backend replaces the null one in Stage 2.
+  target_sources(neui-xplhost PRIVATE platform_android.cpp)
+  target_compile_definitions(neui-xplhost PRIVATE NEUI_PLATFORM_ANDROID=1)
+  target_include_directories(neui-xplhost SYSTEM PRIVATE
+    ${PROJECT_SOURCE_DIR}/third_party/stb)
+  target_link_libraries(neui-xplhost PRIVATE neui-backend-null)
+  # The null backend draws nothing, so no shader interface (never hand one
+  # out inert). Goes with the null backend in Stage 2.
+  target_compile_definitions(neui-xplhost PRIVATE NEUI_NO_SHADERS=1)
 elseif(UNIX)
   # Linux (and other X11 Unixes): Cairo software backend + X11 platform layer.
   find_package(PkgConfig REQUIRED)

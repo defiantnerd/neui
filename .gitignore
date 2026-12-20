@@ -50,3 +50,11 @@ CMakeSettings.json
 
 # Playwright install for the web test runner (tests/web/run_page.mjs)
 tests/web/node_modules
+
+# Android (plans/android-host.md): local SDK pointers, keystores, IDE state
+local.properties
+*.keystore
+*.jks
+.gradle/
+.cxx/
+.idea/

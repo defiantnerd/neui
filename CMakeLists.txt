@@ -223,7 +223,8 @@ endif()
 if(NEUI_IOS)
   add_subdirectory("hosts/ios")
 endif()
-if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
+# Emscripten and the Android NDK both set UNIX; neither has X11 / Cairo.
+if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND NOT ANDROID)
   add_subdirectory("backends/cairo")
 endif()
 if(EMSCRIPTEN)
@@ -251,6 +252,16 @@ add_subdirectory("hosts/crossplatform")
 # everywhere. Defaults ON when neui is the top-level project, OFF as a
 # subproject; override with -DNEUI_BUILD_TESTS=ON/OFF (option defined above).
 if(NEUI_BUILD_TESTS)
+  # Android test binaries are command-line executables for the device, so
+  # ctest runs them there through adb (the web build gets node from its
+  # toolchain the same way). Set before the tests exist, which is when a target
+  # takes the emulator over; -DCMAKE_CROSSCOMPILING_EMULATOR=<other command>
+  # replaces it, an empty value runs them on the host (they will not start).
+  # The wrapper is a shell script, so a Windows host needs its own.
+  if(ANDROID AND CMAKE_HOST_UNIX AND NOT DEFINED CMAKE_CROSSCOMPILING_EMULATOR)
+    set(CMAKE_CROSSCOMPILING_EMULATOR
+        "${PROJECT_SOURCE_DIR}/tests/android/adb_run.sh")
+  endif()
   enable_testing()
   add_subdirectory("tests")
 endif()
