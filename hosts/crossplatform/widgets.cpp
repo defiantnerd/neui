@@ -547,8 +547,14 @@ namespace xpl_host
           is_modal_dialog = !wd.attrs ||
                             wd.attrs->get_int(NEUI_ATTR_MODAL, 1) != 0;
           void* owner_native = s->_widgets[wd.owner_index].native_handle;
-          if (owner_native && is_modal_dialog)
+          if (owner_native && is_modal_dialog) {
             platform_set_window_enabled(owner_native, false);
+            // The Android layer ends what is in flight on the owner here (a
+            // held press gets its UP, a knob its GESTURE_END), which reaches
+            // client code - a handler may have destroyed this dialog. `wd`
+            // is not touched again until the slot is known to be alive.
+            if (!s->_widgets.exists(idx)) return;
+          }
         }
         // Native blocking modal: spin a nested OS pump until the dialog
         // is destroyed. The destroy path (platform_win32.cpp WM_DESTROY /
@@ -557,7 +563,7 @@ namespace xpl_host
         // Session::end_modal, so the pump exits and widget_show returns to the
         // caller.
         if (is_modal_dialog) {
-          auto* fw = dynamic_cast<FrameWidget*>(&wd);
+          auto* fw = dynamic_cast<FrameWidget*>(&s->_widgets[idx]);
           if (fw) {
             // Take focus INTO the dialog before the pump starts. Focus is
             // session-global and key routing goes by it, not by which window the
@@ -572,6 +578,11 @@ namespace xpl_host
             // window it just blocked, which is the whole defect. Clearing is the
             // honest fallback: no control here can take it.
             if (!s->is_in_subtree(s->_focused_widget, idx)) s->set_focus(0);
+            // Both focus moves dispatch WIDGET_FOCUS into client code, which
+            // may destroy the dialog: `fw` is looked up again.
+            if (!s->_widgets.exists(idx)) return;
+            fw = dynamic_cast<FrameWidget*>(&s->_widgets[idx]);
+            if (!fw) return;
             // Hold a share of the flag across the pump. The pump outlives the
             // widget in the ordinary case - a client callback destroying the
             // dialog is how a modal show is meant to end - so polling through
@@ -705,6 +716,18 @@ namespace xpl_host
     // invalidates that cache.
     if (auto* ml = dynamic_cast<MultilineWidget*>(&wd))
       ml->mark_lines_dirty();
+
+    // A caret / selection past the new end would make the next edit throw
+    // (std::string::insert out of range - found by the Android text harness,
+    // the same on every xpl platform): clamp both, on a character boundary.
+    auto clamp_caret = [&](int& pos) { pos = neui_detail::te_clamp_caret(wd.text, pos); };
+    if (auto* ib = dynamic_cast<InputBoxWidget*>(&wd)) {
+      clamp_caret(ib->cursor_pos);
+      clamp_caret(ib->sel_anchor);
+    } else if (auto* ml = dynamic_cast<MultilineWidget*>(&wd)) {
+      clamp_caret(ml->cursor_pos);
+      clamp_caret(ml->sel_anchor);
+    }
 
     // Frame windows: push the text into the native title bar when live.
     if (wd.is_frame() && wd.native_handle)

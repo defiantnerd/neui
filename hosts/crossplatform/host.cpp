@@ -2225,11 +2225,22 @@ namespace xpl_host
     return true;
   }
 
+  // NEUI_ATTR_READONLY on an INPUTBOX: navigation, selection and copy work,
+  // nothing edits the text - the MULTILINE rule (typed characters, Backspace,
+  // Delete, cut, paste, undo / redo, IME composition, insert_text).
+  static bool ib_readonly(const WidgetData& wd)
+  {
+    return wd.attrs && wd.attrs->get_int(NEUI_ATTR_READONLY, 0) != 0;
+  }
+
   // IME composition state machine for the single-line input box.
   bool InputBoxWidget::on_composition(int kind, const char* utf8,
                                       int byte_len, int caret_byte,
                                       const uint8_t* per_byte_attrs)
   {
+    // A read-only field refuses a composition (as MULTILINE does); one that
+    // runs already may still end.
+    if (ib_readonly(*this) && kind != COMP_END) return false;
     switch (kind) {
     case COMP_START:
       composition_pre_state = neui_detail::EditState{ text, cursor_pos, sel_anchor };
@@ -2303,6 +2314,7 @@ namespace xpl_host
     using namespace neui_detail;
     const bool shift = (modifiers & NEUI_KMOD_SHIFT) != 0;
     const bool ctrl  = (modifiers & NEUI_KMOD_CTRL)  != 0;
+    const bool readonly = ib_readonly(*this);
 
     switch (keycode) {
     case NEUI_KEY_LEFT:
@@ -2322,9 +2334,11 @@ namespace xpl_host
       overwrite_mode = !overwrite_mode;
       repaint(); return true;
     case NEUI_KEY_BACK:
+      if (readonly) return true;
       te_backspace     (text, cursor_pos, sel_anchor, ctrl, &history);
       repaint(); return true;
     case NEUI_KEY_DELETE:
+      if (readonly) return true;
       te_delete_forward(text, cursor_pos, sel_anchor, ctrl, &history);
       repaint(); return true;
     case NEUI_KEY_A:
@@ -2347,7 +2361,6 @@ namespace xpl_host
       break;
     case NEUI_KEY_X:
       if (ctrl) {
-        bool readonly = attrs && attrs->get_int(NEUI_ATTR_READONLY, 0) != 0;
         std::string sel = te_selected_text(text, cursor_pos, sel_anchor);
         if (!sel.empty()) {
           platform_clipboard_set_text(sel.c_str(), (uint32_t)sel.size());
@@ -2363,7 +2376,6 @@ namespace xpl_host
       break;
     case NEUI_KEY_V:
       if (ctrl) {
-        bool readonly = attrs && attrs->get_int(NEUI_ATTR_READONLY, 0) != 0;
         if (readonly) return true;
         int n = platform_clipboard_get_text(nullptr, 0);
         if (n > 0) {
@@ -2379,6 +2391,7 @@ namespace xpl_host
       break;
     case NEUI_KEY_Z:
       if (ctrl) {
+        if (readonly) return true;
         if (shift) te_redo(text, cursor_pos, sel_anchor, history);
         else       te_undo(text, cursor_pos, sel_anchor, history);
         repaint();
@@ -2387,6 +2400,7 @@ namespace xpl_host
       break;
     case NEUI_KEY_Y:
       if (ctrl) {
+        if (readonly) return true;
         te_redo(text, cursor_pos, sel_anchor, history);
         repaint();
         return true;
@@ -2441,6 +2455,7 @@ namespace xpl_host
   bool InputBoxWidget::on_keychar(uint32_t codepoint, uint32_t /*modifiers*/)
   {
     using namespace neui_detail;
+    if (ib_readonly(*this)) return false;
     if (codepoint < 0x20 || codepoint == 0x7F) return false;
     char buf[4];
     int  n = te_encode_utf8(codepoint, buf);
@@ -2463,8 +2478,7 @@ namespace xpl_host
 
   bool InputBoxWidget::insert_text(const std::string& utf8)
   {
-    bool readonly = attrs && attrs->get_int(NEUI_ATTR_READONLY, 0) != 0;
-    if (readonly || utf8.empty()) return false;
+    if (ib_readonly(*this) || utf8.empty()) return false;
     neui_detail::te_paste(text, cursor_pos, sel_anchor, utf8,
                           /*strip_newlines=*/true, &history);
     repaint();
@@ -8462,6 +8476,7 @@ namespace xpl_host
 
     case NEUI_KEY_Z:
       if (ctrl) {
+        if (readonly) return true;
         if (shift) te_redo(text, cursor_pos, sel_anchor, history);
         else       te_undo(text, cursor_pos, sel_anchor, history);
         scroll(); repaint();
@@ -8471,6 +8486,7 @@ namespace xpl_host
 
     case NEUI_KEY_Y:
       if (ctrl) {
+        if (readonly) return true;
         te_redo(text, cursor_pos, sel_anchor, history);
         scroll(); repaint();
         return true;

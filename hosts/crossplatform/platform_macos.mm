@@ -1760,7 +1760,9 @@ static int utf16_caret_to_utf8_bytes(NSString* s, NSUInteger u16_offset)
 // neuiMenuPick: reads the item's tag (= cmd_id assigned by widgets.cpp),
 // walks up the supermenu chain to the root NSMenu, looks up the owning
 // menubar's widget_id from the associated object, then calls
-// Session::dispatch_menu_event on the owning Session.
+// Session::dispatch_menu_command on that menu bar of the owning Session
+// (dispatch_menu_event, the first bar holding the id, only when the bar is
+// gone).
 
 extern "C" {
 extern char kNEUIMenubarWidgetIdAssoc;
@@ -2609,8 +2611,8 @@ namespace xpl_host
   // -------------------------------------------------------------------------
   // Native menu bar (NSMenu / NSMenuItem). The macOS menu bar is process-global
   // (NSApp.mainMenu); per-frame menubars all funnel into it. NSMenuItem
-  // activations route through NEUIMenuTarget.neuiMenuPick: -> the matching
-  // Session::dispatch_menu_event.
+  // activations route through NEUIMenuTarget.neuiMenuPick: -> the owning
+  // menu bar's Session::dispatch_menu_command.
 
   bool platform_menubar_in_frame() { return false; }   // macOS uses the global NSMenu
   int  platform_frame_extra_top_inset(void* /*nh*/, bool /*has_menubar*/) { return 0; }
