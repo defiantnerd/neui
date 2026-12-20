@@ -1807,7 +1807,19 @@ namespace xpl_host {
   if (session_id == 0) return;
   size_t sess_idx = static_cast<size_t>(session_id) - 1;
   if (sess_idx >= xpl_host::sessions.size() || !xpl_host::sessions[sess_idx]) return;
-  xpl_host::sessions[sess_idx]->dispatch_menu_event(cmd_id);
+  xpl_host::Session* s = xpl_host::sessions[sess_idx].get();
+  // The menu bar this NSMenu belongs to dispatches its own item: command ids
+  // restart at 0x8000 in every menu bar, so dispatch_menu_event (the first bar
+  // holding the id) would pick another frame's item when two frames of the
+  // session have a menu bar. It stays the fallback for a bar that is gone.
+  const uint32_t mb_idx = mb_widget_id & 0xffff;
+  if (s->_widgets.exists(mb_idx) && s->_widgets[mb_idx].widget_id == mb_widget_id) {
+    if (auto* mb = dynamic_cast<xpl_host::MenubarWidget*>(&s->_widgets[mb_idx])) {
+      s->dispatch_menu_command(*mb, cmd_id);
+      return;
+    }
+  }
+  s->dispatch_menu_event(cmd_id);
 }
 
 @end

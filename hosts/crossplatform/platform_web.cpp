@@ -1423,8 +1423,10 @@ namespace
   void teardown_window(WebFrame* f, WidgetData* wd)
   {
     Session* s = f->session;
-    if (s && wd && wd->is_dialog() && wd->owner_index != 0 &&
-        s->_widgets.exists(wd->owner_index)) {
+    // Every DIALOG ends its modal show here - also one whose owner is gone
+    // already (a close request on it would otherwise leave its show blocked);
+    // only giving the owner its input back needs the owner.
+    if (s && wd && wd->is_dialog()) {
       const uint32_t idx       = wd->index;
       const uint32_t owner_idx = wd->owner_index;
       const bool modal = !wd->attrs || wd->attrs->get_int(NEUI_ATTR_MODAL, 1) != 0;
@@ -1439,7 +1441,7 @@ namespace
         if (!f) return;
         wd = s->get_widget(idx);
       }
-      void* owner_native = s->_widgets.exists(owner_idx)
+      void* owner_native = owner_idx != 0 && s->_widgets.exists(owner_idx)
                              ? s->_widgets[owner_idx].native_handle : nullptr;
       if (modal && owner_native) {
         platform_set_window_enabled(owner_native, true);

@@ -7101,7 +7101,11 @@ namespace xpl_host
         if (r.enabled) {
           uint32_t cmd_id = mb.menu_items.at(r.item_id).cmd_id;
           close_menubar_menu();
-          dispatch_menu_event(cmd_id);
+          // This menu bar's own item: command ids restart at 0x8000 in every
+          // menu bar, so the session-wide dispatch_menu_event would hand the
+          // pick to the first bar holding the same id (another frame's - a
+          // dialog's menu picked its owner's item).
+          dispatch_menu_command(*mbp, cmd_id);
         }
         return true;  // disabled leaf: consume, no action
       }
@@ -7314,7 +7318,7 @@ namespace xpl_host
         } else if (menu_item_enabled(mb, _menu_hover_item)) {
           uint32_t cmd_id = mb.menu_items.at(_menu_hover_item).cmd_id;
           close_menubar_menu();
-          dispatch_menu_event(cmd_id);
+          dispatch_menu_command(*mbp, cmd_id);   // this bar's own item (see handle_menubar_click)
         }
       }
       return true;
@@ -7345,7 +7349,9 @@ namespace xpl_host
         // disabled UIKeyCommand element would otherwise still dispatch.
         if (!mi.enabled) continue;
         if (mi.shortcut_key == keycode && (mi.shortcut_mods & mask) == mods) {
-          dispatch_menu_event(mi.cmd_id);
+          // This bar's own item, not the first bar with the same command id
+          // (see handle_menubar_click).
+          dispatch_menu_command(*mbp, mi.cmd_id);
           return true;  // accelerator fired (consumed regardless of handler)
         }
       }
