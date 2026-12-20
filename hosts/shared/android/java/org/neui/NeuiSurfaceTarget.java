@@ -66,8 +66,14 @@ public final class NeuiSurfaceTarget {
   private int width, height;
   private boolean valid, rebind;
 
-  /** The neui frame bound to this target (0 = none). Records carry it; guarded by lock. */
-  int frameId;
+  /**
+   * The neui frame bound to this target (0 = none). Records carry it. Written
+   * under the lock; volatile because input records read it without the lock -
+   * the neui thread holds the lock across syncAndDraw, and the UI thread must
+   * never wait for that (a record for a frame that just went away is dropped
+   * on the neui side).
+   */
+  volatile int frameId;
 
   // neui thread only (releaseRenderer and present take the lock for the
   // parts the UI thread can race with).

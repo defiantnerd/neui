@@ -4,12 +4,13 @@
 // android_main.cpp starts from the Activity's first onCreate; every Session
 // call, client callback and paint happens there. The UI thread never waits on
 // it: the Java glue (hosts/shared/android/java/org/neui) only queues records
-// (NeuiBridge.post -> android_post) keyed by frame id - the frame may be gone
-// by the time a record is read - and wakes the neui thread's ALooper through a
-// pipe. The loop is the Linux select() loop shape with the web host's
-// queue-only rule: ALooper_pollOnce sleeps until a record, the next timer or a
-// vsync; platform_run, platform_run_modal_until and pump_once are that loop
-// with different exit conditions, so a nested loop runs on the same stack.
+// (NeuiBridge.post / postInput -> android_post / android_post_input) keyed by
+// frame id - the frame may be gone by the time a record is read - and wakes
+// the neui thread's ALooper through a pipe. The loop is the Linux select()
+// loop shape with the web host's queue-only rule: ALooper_pollOnce sleeps
+// until a record, the next timer, a touch deadline or a vsync;
+// platform_run, platform_run_modal_until and pump_once are that loop with
+// different exit conditions, so a nested loop runs on the same stack.
 //
 // Painting is paced by AChoreographer: an invalidation asks for the next vsync,
 // and the frame callback (run inside pollOnce) lets the loop paint every dirty
@@ -20,25 +21,46 @@
 // NeuiSurfaceView. Its create size and position are ignored: the surface's
 // size arrives as a record and becomes a RESIZE in logical px, with
 // 1 logical px = 1 dp; the exact (fractional) density reaches the backend
-// through neui_hwui_backend::set_scale, as on the web. Losing the surface
-// (Home, a screen lock, an Activity instance the system recreates) leaves
-// the frame surfaceless - it keeps its widgets and is simply not painted -
-// and the next surface, from whichever instance provides it, repaints it in
-// full. The last Activity instance finishing (Back, finish) closes every
+// through neui_hwui_backend::set_scale, as on the web. The window is edge to
+// edge: the surface lies under the status bar, the navigation bar and the
+// display cutout. Their sizes arrive as EV_INSETS; the top one is the frame's
+// extra top inset (platform_frame_extra_top_inset, as on iOS), so content and
+// the in-frame menubar band start below the status bar, and all four are
+// reported - not subtracted - through NEUI_API_METRICS::safe_area_insets.
+// Losing the surface (Home, a screen lock, an Activity instance the system
+// recreates) leaves the frame surfaceless - it keeps its widgets and is simply
+// not painted - and the next surface, from whichever instance provides it,
+// repaints it in full. The last Activity instance finishing closes every
 // frame through the no-veto path (APP_QUIT is delivered but cannot keep it),
 // so run() returns; main() returning finishes the Activity and the process
-// exits.
+// exits. Back is a close request with the APP_QUIT veto (handle_back).
 //
-// Stage 2 is output only. Input, DIALOG frames, menus, message boxes,
-// clipboard, IME, cursors and APK assets are honest no-ops or failures below,
-// each naming the stage that brings it.
+// Input (Stage 3). A finger or a stylus goes through the touch classifier
+// (hosts/shared/touch_gesture.h, one per frame): this file hit-tests at the
+// DOWN, performs the classifier's actions through the dispatch entry points
+// every platform layer uses, and runs a pan through the shared scroll
+// kinetics with iOS's momentum and spring-back. A mouse takes the desktop
+// path (hover, buttons, a synthesised double click, the wheel), mirroring
+// platform_linux.cpp / platform_web.cpp. Hardware keys arrive already
+// filtered (NeuiActivity.dispatchKeyEvent asks android_key_wanted) and are
+// routed in the Linux order: popup gates, Tab, an open menubar, accelerators,
+// KEYDOWN, KEYCHAR. The decisions that need no Session live in
+// hosts/shared/android/input_android.h and are Tier-1 tested.
+//
+// Not yet: DIALOG windows, modal show, popup_menu and message boxes (Stage 4 -
+// a blocking call fails at once rather than hang), the soft keyboard, IME and
+// the clipboard (Stage 5), partial repaint (Stage 6), file dialogs and drag and
+// drop (Stage 7); each stub below names its stage.
 
 #include "host.h"
 #include "platform.h"
 #include <neui/neui.h>
 
 #include <jni.h>
+#include <android/asset_manager.h>
+#include <android/asset_manager_jni.h>
 #include <android/choreographer.h>
+#include <android/input.h>
 #include <android/log.h>
 #include <android/looper.h>
 #include <fcntl.h>
@@ -56,7 +78,13 @@
 
 // Full DataItem definition for the item-based clipboard stubs below.
 #include "../shared/clipboard_item.h"
+#include "../shared/cursor_kind.h"
 #include "../shared/metrics.h"
+#include "../shared/resource_provider.h"
+#include "../shared/touch_gesture.h"
+#include "../shared/android/input_android.h"
+#include "../shared/android/keys_android.h"
+#include "../shared/android/theme_provider_android.h"
 #include "../../backends/hwui/hwui_backend.h"
 
 // This TU emits the single stb_image implementation for the Android host.
@@ -66,6 +94,9 @@
 
 namespace xpl_host
 {
+  // The host's session registry (host.cpp).
+  Session* session_by_id(uint32_t session_id);
+
 namespace
 {
   const char* k_tag = "neui";
@@ -78,6 +109,15 @@ namespace
   jmethodID m_density = nullptr;        // density()F
   jmethodID m_set_title = nullptr;      // setTitle(Ljava/lang/String;)V
   jmethodID m_main_returned = nullptr;  // onMainReturned(I)V
+  jmethodID m_night = nullptr;          // nightMode()Z
+  jmethodID m_font_scale = nullptr;     // fontScale()F
+  jmethodID m_anim_scale = nullptr;     // animatorScaleNow()F
+  jmethodID m_pointer_icon = nullptr;   // setPointerIcon(I)V
+
+  // The APK's assets (NeuiActivity hands its AssetManager to nativeStart; the
+  // global ref keeps the Java object - and so the native one - alive).
+  jobject        g_asset_ref = nullptr;
+  AAssetManager* g_assets    = nullptr;
 
   JNIEnv* env()
   {
@@ -101,9 +141,20 @@ namespace
   // Types: NeuiBridge.EV_*.
   enum : int {
     EV_SURFACE = 1, EV_SURFACE_LOST = 2, EV_PAUSE = 3, EV_RESUME = 4, EV_DESTROY = 5,
-    EV_FOCUS = 6, EV_DENSITY = 7,
+    EV_FOCUS = 6, EV_CONFIG = 7, EV_INSETS = 8, EV_BACK = 9, EV_STOP = 10, EV_START = 11,
+    EV_TOUCH = 20, EV_MOUSE = 21, EV_HOVER = 22, EV_SCROLL = 23, EV_KEY = 24,
   };
-  struct Record { int type; int frame; float a, b, c, d; };
+  // a..d: the float payload (px, scale factors); i: the int payload of an
+  // input record (see NeuiBridge.EV_*); t: the input event's own time,
+  // SystemClock.uptimeMillis - the CLOCK_MONOTONIC base now_ms() reads.
+  struct Record
+  {
+    int     type  = 0;
+    int     frame = 0;
+    float   a = 0, b = 0, c = 0, d = 0;
+    int32_t i[6]  = {};
+    int64_t t     = 0;
+  };
 
   // Immortal (leaked), as platform_linux.cpp's g_windows: System.exit runs
   // static destructors while the UI thread may still post.
@@ -131,7 +182,32 @@ namespace
     (void)!write(g_pipe[1], &c, 1);
   }
 
+  void push_record(const Record& r)
+  {
+    {
+      std::lock_guard<std::mutex> lock(queue_mutex());
+      ensure_pipe_locked();
+      queue().push_back(r);
+    }
+    wake();
+  }
+
+  // The time of the oldest touch sample still queued for `frame`, or
+  // k_touch_no_pending_input: a touch deadline never fires later than a
+  // sample that happened before it (touch_gesture.h, tick).
+  uint64_t oldest_pending_touch_ms(int frame)
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex());
+    for (const Record& r : queue())
+      if (r.type == EV_TOUCH && r.frame == frame)
+        return r.t > 0 ? static_cast<uint64_t>(r.t) : 0u;
+    return neui_detail::k_touch_no_pending_input;
+  }
+
   // ---- Frames ------------------------------------------------------------------
+
+  // What a touch pan scrolls (iOS's _pan_kind, platform_ios.mm).
+  enum PanKind { PAN_NONE = 0, PAN_GRID = 1, PAN_SECTION = 2, PAN_LINE = 3, PAN_COMBO = 4 };
 
   struct AndroidFrame
   {
@@ -148,6 +224,42 @@ namespace
     bool      clock_anim   = false;
     bool      warned_drop  = false;
     int       dropped_in_a_row = 0;   // present_dropped results since the last frame shown
+
+    // System bars + cutout, logical px (from g_insets_px at this density).
+    int       ins_l = 0, ins_t = 0, ins_r = 0, ins_b = 0;
+
+    // ---- Touch
+    neui_detail::TouchGesture gesture;
+    // The current touch stream went to an overlay at its DOWN (a toast, the
+    // menubar, a popup menu): the rest of it is swallowed, the classifier
+    // never sees it.
+    bool      touch_overlay = false;
+    // An open combo list owns the current touch stream: a tap commits or
+    // closes through handle_combo_click, a pan scrolls the list.
+    bool      touch_combo   = false;
+    uint32_t  touch_meta    = 0;       // meta state of the newest touch sample
+    // The release this batch performs (MouseUp), for its CLICK.
+    uint32_t  up_hit = 0, up_pressed = 0;
+    // The latched pan (iOS pickScrollTargetAt:), and what it accumulated.
+    int       pan_kind      = PAN_NONE;
+    uint32_t  scroll_widget = 0;       // GRID / SECTION driven by the kinetics
+    uint32_t  scroll_inner  = 0;       // the widget under the pan's start
+    double    line_accum_x  = 0.0, line_accum_y = 0.0;
+    float     pan_ox = 0.0f, pan_oy = 0.0f;   // the pan's DOWN point (combo wheel)
+    neui_detail::TouchFling fling;
+    uint64_t  fling_last_ms = 0;
+    bool      pan_anim      = false;   // momentum / spring-back of the pan in flight
+    bool      panning       = false;   // between SCROLL_BEGIN and SCROLL_END (the finger is on)
+
+    // ---- Mouse (the desktop path)
+    uint32_t  mouse_buttons = 0;       // MotionEvent button state last seen
+    bool      swallow_release = false; // a left press an overlay consumed
+    double    last_click_ms = -1.0e9;  // double-click synthesis (as the web host)
+    float     last_click_x  = 0.0f, last_click_y = 0.0f;
+    double    scroll_v_accum = 0.0, scroll_h_accum = 0.0;   // fractional wheel lines
+    // GRID / SECTION spring-back after a wheel, stepped by the heartbeat.
+    uint32_t  bouncing_grid_index    = 0;
+    uint32_t  bouncing_section_index = 0;
   };
 
   // Immortal, as the queue above.
@@ -161,6 +273,13 @@ namespace
   bool     g_quit            = false;
   bool     g_in_paint        = false;
   int      g_loop_depth      = 0;
+  // The Activity is stopped (not visible): client timers wait, as they do
+  // for a suspended iOS app and a hidden browser tab, and fire once (late) on
+  // the way back - the TimerTable never catches up.
+  bool     g_stopped         = false;
+  bool     g_reduced_motion  = false;   // ANIMATOR_DURATION_SCALE == 0
+  float    g_font_scale      = 1.0f;
+  int      g_insets_px[4]    = { 0, 0, 0, 0 };   // l, t, r, b (EV_INSETS)
 
   ALooper* g_looper       = nullptr;
   bool     g_vsync_posted = false;   // a frame callback is pending
@@ -170,6 +289,13 @@ namespace
   // The animation heartbeat: one 16 ms tick shared by every frame while any
   // of them animates (as on Linux and the web), 0 = idle.
   uint64_t g_next_tick_ms = 0;
+
+  // One wheel notch scrolls this many lines (the Win32 default, as on Linux
+  // and the web).
+  constexpr int    ANDROID_WHEEL_LINES = 3;
+  // A finger moving this far scrolls a LISTBOX / TREEVIEW one notch (iOS's
+  // kScrollLinePointsPerNotch).
+  constexpr double PAN_PX_PER_NOTCH = 24.0;
 
   uint64_t now_ms()
   {
@@ -197,6 +323,18 @@ namespace
     const float d = e->CallStaticFloatMethod(g_bridge, m_density);
     if (jni_failed(e) || !(d > 0.0f)) return 1.0f;
     return d;
+  }
+
+  void dispatch_metrics_changed(AndroidFrame* f)
+  {
+    Session* s = f->session;
+    auto* wd = s ? s->get_widget(f->widget_index) : nullptr;
+    if (!wd) return;
+    neui_event_t ev = {};
+    ev.type                  = NEUI_EVENT_METRICS_CHANGED;
+    ev.data.metrics.widget   = { wd->widget_id };
+    ev.data.metrics.ui_scale = neui_detail::painted_ui_scale();
+    s->dispatch_event(&ev);
   }
 
   // ---- Vsync ---------------------------------------------------------------------
@@ -242,10 +380,15 @@ namespace
     auto* wd = f->session->get_widget(f->widget_index);
     if (!wd || !wd->render_ctx) return;
     neui_hwui_backend::set_vsync_time(g_vsync_ns);
+    const int id = f->id;
+    neui_render_ctx_t ctx = wd->render_ctx;
     g_in_paint = true;
-    f->session->paint_frame(wd->render_ctx, f->widget_index, nullptr);
+    f->session->paint_frame(ctx, f->widget_index, nullptr);
     g_in_paint = false;
-    switch (neui_hwui_backend::last_present_status(wd->render_ctx)) {
+    // A paint callback reaches client code, which may have closed the frame
+    // (its render context is then gone too).
+    if (!(f = find_frame(id))) return;
+    switch (neui_hwui_backend::last_present_status(ctx)) {
       case neui_hwui_backend::present_ok:
         f->dropped_in_a_row = 0;
         break;
@@ -296,8 +439,15 @@ namespace
 
   bool any_window_animating()
   {
-    for (auto& kv : frames())
-      if (kv.second->toast_anim || kv.second->clock_anim) return true;
+    for (auto& kv : frames()) {
+      const AndroidFrame* f = kv.second;
+      // The toast and the session clock only while the frame can show them:
+      // a stopped app (no surface) does not wake every 16 ms for frames
+      // nobody sees. EV_SURFACE / EV_START re-arm the heartbeat.
+      if (((f->toast_anim || f->clock_anim) && f->has_surface) || f->pan_anim ||
+          f->bouncing_grid_index || f->bouncing_section_index)
+        return true;
+    }
     return false;
   }
 
@@ -306,15 +456,82 @@ namespace
     if (g_next_tick_ms == 0) g_next_tick_ms = now_ms() + 16;
   }
 
+  bool pan_bounce_step(AndroidFrame* f);
+  void stop_fling(AndroidFrame* f);
+  void feed_pan(AndroidFrame* f, double dx, double dy, bool began, bool changed, bool ended,
+                bool momentum, bool momentum_ended);
+
+  // Advance a wheel's GRID / SECTION spring-back by one 16 ms step (mirrors
+  // platform_web.cpp step_scroll_bounce).
+  void step_wheel_bounce(AndroidFrame* f)
+  {
+    using namespace neui_detail;
+    Session* s = f->session;
+    if (f->bouncing_grid_index) {
+      auto* hw = s->get_widget(f->bouncing_grid_index);
+      GridModel* model = hw ? hw->grid_model_ptr() : nullptr;
+      if (!model) {
+        f->bouncing_grid_index = 0;
+      } else {
+        auto cfg = grid_read_config(hw->attrs.get());
+        GridViewport vp = grid_compute_viewport(*model, hw->width, hw->height,
+                                                 cfg.row_h, cfg.header_h);
+        bool more = grid_scroll_bounce_step(*model, vp, cfg.row_h);
+        s->invalidate_widget_rect(f->bouncing_grid_index);
+        if (!more) f->bouncing_grid_index = 0;
+      }
+    }
+    if (f->bouncing_section_index) {
+      auto* sw = s->get_widget(f->bouncing_section_index);
+      SectionScrollState* st = sw ? sw->scroll_state_ptr() : nullptr;
+      const SectionLayout* L = sw ? sw->section_layout_ptr() : nullptr;
+      if (!st || !L) {
+        f->bouncing_section_index = 0;
+      } else {
+        bool more_v = section_scroll_bounce_step(*st, *L, false);
+        bool more_h = section_scroll_bounce_step(*st, *L, true);
+        s->invalidate_widget_rect(f->bouncing_section_index);
+        if (!more_v && !more_h) f->bouncing_section_index = 0;
+        // SCROLL_CHANGED reaches client code, which may close the frame:
+        // last, and the caller re-resolves the frame by id.
+        sw->notify_scroll_changed();
+      }
+    }
+  }
+
+  // One frame of a touch pan's momentum + spring-back (iOS scrollTick:).
+  void step_pan(AndroidFrame* f, uint64_t now)
+  {
+    if (f->pan_kind == PAN_NONE) { f->pan_anim = false; f->fling.stop(); return; }
+    const int id = f->id;
+    if (f->fling.active) {
+      const double dt = static_cast<double>(now - f->fling_last_ms) / 1000.0;
+      f->fling_last_ms = now;
+      double dx = 0.0, dy = 0.0;
+      const bool spent = f->fling.step(dt, dx, dy);
+      feed_pan(f, dx, dy, false, false, false, true, spent);
+      if (!(f = find_frame(id))) return;   // a SCROLL_CHANGED handler closed it
+    }
+    const bool settling = pan_bounce_step(f);
+    if (!(f = find_frame(id))) return;
+    f->pan_anim = f->fling.active || settling;
+    if (!f->pan_anim) f->pan_kind = PAN_NONE;   // the pan is over: nothing latched any more
+  }
+
   void tick_animations()
   {
+    const uint64_t now = now_ms();
     std::vector<int> ids;
     for (auto& kv : frames()) ids.push_back(kv.first);
     for (int id : ids) {
       AndroidFrame* f = find_frame(id);
       if (!f || !f->session) continue;
       if (f->toast_anim) f->needs_paint = true;
-      if (f->clock_anim)
+      step_wheel_bounce(f);
+      if (!(f = find_frame(id))) continue;
+      if (f->pan_anim) step_pan(f, now);
+      if (!(f = find_frame(id))) continue;
+      if (f->clock_anim && f->has_surface)
         f->clock_anim = f->session->animation_tick(f->widget_index) != 0;
     }
   }
@@ -333,7 +550,7 @@ namespace
   void service_client_timers()
   {
     auto& m = client_timer_sessions();
-    if (m.empty()) return;
+    if (m.empty() || g_stopped) return;
     const uint64_t now = now_ms();
     std::vector<Session*> due;   // a handler may add or remove timers / sessions
     for (auto& kv : m)
@@ -346,9 +563,29 @@ namespace
     }
   }
 
+  // Touch deadlines (a long press needs no movement to fire). Every queued
+  // sample has been fed by the drain before this runs; `oldest_pending`
+  // guards against one that arrived since.
+  void perform_touch(AndroidFrame* f, const neui_detail::TouchActions& acts);
+
+  void service_touch()
+  {
+    const uint64_t now = now_ms();
+    std::vector<int> ids;
+    for (auto& kv : frames())
+      if (kv.second->gesture.next_deadline_ms() <= now) ids.push_back(kv.first);
+    for (int id : ids) {
+      AndroidFrame* f = find_frame(id);
+      if (!f) continue;
+      const auto acts = f->gesture.tick(now, oldest_pending_touch_ms(id));
+      if (acts.count) perform_touch(f, acts);
+    }
+  }
+
   void service_timers()
   {
     service_client_timers();
+    service_touch();
     if (g_next_tick_ms == 0) return;
     const uint64_t now = now_ms();
     if (now < g_next_tick_ms) return;
@@ -356,12 +593,18 @@ namespace
     g_next_tick_ms = any_window_animating() ? now + 16 : 0;
   }
 
-  // pollOnce timeout: until the heartbeat or a client timer is due, or none.
+  // pollOnce timeout: until the heartbeat, a client timer or a touch deadline
+  // is due, or none.
   int wait_timeout_ms(int cap_ms)
   {
     uint64_t due = g_next_tick_ms;
-    for (auto& kv : client_timer_sessions())
-      if (due == 0 || kv.second.next_ms < due) due = kv.second.next_ms;
+    if (!g_stopped)
+      for (auto& kv : client_timer_sessions())
+        if (due == 0 || kv.second.next_ms < due) due = kv.second.next_ms;
+    for (auto& kv : frames()) {
+      const uint64_t d = kv.second->gesture.next_deadline_ms();
+      if (d != neui_detail::k_touch_no_deadline && (due == 0 || d < due)) due = d;
+    }
     int t = -1;
     if (due != 0) {
       const uint64_t now = now_ms();
@@ -372,6 +615,39 @@ namespace
   }
 
   // ---- Frame geometry ------------------------------------------------------------
+
+  // The system bars + cutout at this frame's density. On a change the content
+  // area moves: a RESIZE when the height below the top inset changed, and
+  // METRICS_CHANGED either way (rotation moves the cutout from the top to a
+  // side, the navigation bar from the bottom to a side).
+  void apply_insets(AndroidFrame* f)
+  {
+    Session* s = f->session;
+    auto* wd = s ? s->get_widget(f->widget_index) : nullptr;
+    if (!wd || !f->target) return;
+    const int l = neui_detail::android_px_to_dp_cover(g_insets_px[0], f->density);
+    const int t = neui_detail::android_px_to_dp_cover(g_insets_px[1], f->density);
+    const int r = neui_detail::android_px_to_dp_cover(g_insets_px[2], f->density);
+    const int b = neui_detail::android_px_to_dp_cover(g_insets_px[3], f->density);
+    if (l == f->ins_l && t == f->ins_t && r == f->ins_r && b == f->ins_b) return;
+    const int old_top = s->frame_top_inset(f->widget_index);
+    f->ins_l = l; f->ins_t = t; f->ins_r = r; f->ins_b = b;
+    const int id = f->id;
+    const int new_top = s->frame_top_inset(f->widget_index);
+    // No RESIZE before the surface's size is known: the first insets arrive
+    // ahead of the first surface, and wd's size is still the create size.
+    if (new_top != old_top && f->px_w > 0 && f->px_h > 0 && wd->width > 0 && wd->height > 0) {
+      neui_event_t re = {};
+      re.type               = NEUI_EVENT_RESIZE;
+      re.data.resize.widget = { wd->widget_id };
+      re.data.resize.width  = wd->width;
+      re.data.resize.height = wd->height - new_top;
+      s->dispatch_event(&re);
+      if (!(f = find_frame(id))) return;
+    }
+    dispatch_metrics_changed(f);
+    if ((f = find_frame(id))) f->needs_paint = true;
+  }
 
   // The surface is pw x ph physical px at `density`: the frame's logical size
   // follows (RESIZE when it changed), the backend gets the exact density and
@@ -386,11 +662,18 @@ namespace
     if (density != f->density) {
       f->density = density;
       s->on_dpi_changed(f->widget_index, dpi_for(density));
+      if (!(f = find_frame(id)) || !(wd = s->get_widget(f->widget_index))) return;
       if (wd->render_ctx) neui_hwui_backend::set_scale(wd->render_ctx, density);
     }
     f->px_w = pw;
     f->px_h = ph;
     s->resize_render_ctx(f->widget_index, pw, ph);
+    // The insets in dp depend on the density; their own RESIZE is folded into
+    // the one below when the size changes too.
+    f->ins_l = neui_detail::android_px_to_dp_cover(g_insets_px[0], density);
+    f->ins_t = neui_detail::android_px_to_dp_cover(g_insets_px[1], density);
+    f->ins_r = neui_detail::android_px_to_dp_cover(g_insets_px[2], density);
+    f->ins_b = neui_detail::android_px_to_dp_cover(g_insets_px[3], density);
     const int wlog = static_cast<int>(std::lround(static_cast<double>(pw) / density));
     const int hlog = static_cast<int>(std::lround(static_cast<double>(ph) / density));
     if (wd->width != wlog || wd->height != hlog) {
@@ -463,6 +746,974 @@ namespace
       if (AndroidFrame* f = find_frame(id)) handle_close(f, /*gone*/true);
   }
 
+  // ---- Pointer: shared helpers -----------------------------------------------------
+
+  // Takes the Session, not the frame: the dispatch runs client code, which
+  // may close the frame (teardown deletes the AndroidFrame). Callers that use
+  // their frame afterwards re-resolve it by id.
+  void send_mouse(Session* s, neui_event_type_t type, uint32_t target,
+                  float lx, float ly, uint32_t buttonmap)
+  {
+    if (target == 0 || !s) return;
+    auto* hw = s->get_widget(target);
+    if (!hw) return;
+    neui_event_t ev = {};
+    ev.type                 = type;
+    ev.data.mouse.widget    = { hw->widget_id };
+    ev.data.mouse.x         = static_cast<int>(lx);
+    ev.data.mouse.y         = static_cast<int>(ly);
+    ev.data.mouse.buttonmap = buttonmap;
+    s->dispatch_mouse_event(target, &ev);
+  }
+
+  uint32_t widget_id_of(Session* s, uint32_t idx)
+  {
+    auto* w = idx ? s->get_widget(idx) : nullptr;
+    return w ? w->widget_id : 0u;
+  }
+
+  uint32_t find_scrolling_section(Session* s, uint32_t hit)
+  {
+    auto* hw = s->get_widget(hit);
+    if (hw && hw->scroll_state_ptr()) return hit;
+    for (uint32_t p : s->_widgets.get_all_parents(hit)) {
+      auto* pw = s->get_widget(p);
+      if (pw && pw->scroll_state_ptr()) return p;
+    }
+    return 0;
+  }
+
+  // ---- Touch: the pan (ports platform_ios.mm pickScrollTargetAt: / feedScroll) --
+
+  // Whether a pan starting on `hit` could scroll something (the classifier's
+  // can_pan): a GRID, a scrolling SECTION around it, or a line-scrolled list.
+  // The cheap test at the DOWN; the real latch (with the wheel probe) is at
+  // the pan's start, pick_pan_target.
+  bool could_pan(Session* s, uint32_t hit)
+  {
+    if (hit == 0) return false;
+    auto* hw = s->get_widget(hit);
+    if (!hw) return false;
+    if (hw->grid_model_ptr()) return true;
+    if (find_scrolling_section(s, hit) != 0) return true;
+    const char* t = hw->type;
+    return t && (!std::strcmp(t, NEUI_W_LISTBOX) || !std::strcmp(t, NEUI_W_TREEVIEW));
+  }
+
+  void pick_pan_target(AndroidFrame* f, float x, float y)
+  {
+    Session* s = f->session;
+    f->pan_kind      = PAN_NONE;
+    f->scroll_widget = 0;
+    f->scroll_inner  = 0;
+    if (f->touch_combo) { f->pan_kind = PAN_COMBO; return; }
+    const uint32_t hit = s->widget_at(x, y, f->widget_index);
+    auto* hw = hit ? s->get_widget(hit) : nullptr;
+    if (!hw) return;
+    f->scroll_inner = hit;
+    if (hw->grid_model_ptr()) {
+      f->pan_kind      = PAN_GRID;
+      f->scroll_widget = hit;
+      return;
+    }
+    if (uint32_t sec = find_scrolling_section(s, hit)) {
+      f->pan_kind      = PAN_SECTION;
+      f->scroll_widget = sec;
+      return;
+    }
+    // A line widget (LISTBOX / TREEVIEW): only when it really takes a wheel
+    // notch, probed and undone (iOS), so a pan over a list that cannot scroll
+    // stays inert.
+    if (hw->emit_events && hw->enabled) {
+      neui_event_t probe = {};
+      probe.type                     = NEUI_EVENT_MOUSE_WHEEL;
+      probe.data.wheel.widget        = { hw->widget_id };
+      probe.data.wheel.x             = static_cast<int>(x);
+      probe.data.wheel.y             = static_cast<int>(y);
+      probe.data.wheel.delta         = 1;
+      // The probe runs client code, which may close the frame: the frame's
+      // state is written first and taken back on a miss (by id).
+      const int id = f->id;
+      f->pan_kind = PAN_LINE;
+      if (s->dispatch_wheel_event(hit, &probe)) {
+        neui_event_t undo = probe;
+        undo.data.wheel.delta = -1;
+        s->dispatch_wheel_event(hit, &undo);
+      } else if (AndroidFrame* g = find_frame(id)) {
+        g->pan_kind = PAN_NONE;
+      }
+    }
+  }
+
+  neui_detail::ScrollWheelInput pan_input(double delta_px, bool began, bool changed, bool ended,
+                                          bool momentum, bool momentum_ended)
+  {
+    neui_detail::ScrollWheelInput in;
+    in.precise        = true;   // a finger is pixel-precise: rubber band on
+    in.delta_px       = delta_px;
+    in.phase_began    = began;
+    in.phase_changed  = changed;
+    in.phase_ended    = ended;
+    in.momentum       = momentum;
+    in.momentum_ended = momentum_ended;
+    return in;
+  }
+
+  // One (dx, dy) of finger motion (touch_gesture.h: content follows the
+  // finger) into the latched target. Mirrors iOS feedScrollDX: - the GRID
+  // and SECTION kinetics, the inner widget's first refusal inside a scrolling
+  // SECTION, and whole notches for the line widgets.
+  void feed_pan(AndroidFrame* f, double dx, double dy, bool began, bool changed, bool ended,
+                bool momentum, bool momentum_ended)
+  {
+    using namespace neui_detail;
+    Session* s = f->session;
+
+    if (f->pan_kind == PAN_COMBO) {
+      if (!changed) return;
+      bool horiz = false;
+      const int notch = pan_delta_to_notch(dx, dy, PAN_PX_PER_NOTCH,
+                                           f->line_accum_x, f->line_accum_y, horiz);
+      if (notch != 0 && !horiz) s->handle_combo_wheel(f->pan_ox, f->pan_oy, notch);
+      return;
+    }
+
+    if (f->pan_kind == PAN_GRID) {
+      auto* hw = s->get_widget(f->scroll_widget);
+      GridModel* model = hw ? hw->grid_model_ptr() : nullptr;
+      if (!model) return;
+      auto cfg = grid_read_config(hw->attrs.get());
+      GridViewport vp = grid_compute_viewport(*model, hw->width, hw->height,
+                                               cfg.row_h, cfg.header_h);
+      // GRID kinetics are vertical-only, as on iOS and macOS.
+      GridWheelInput in = pan_input(dy, began, changed, ended, momentum, momentum_ended);
+      GridWheelAction act = grid_scroll_wheel(*model, vp, cfg.row_h, in);
+      if (act.changed) s->invalidate_widget_rect(f->scroll_widget);
+      if (act.start_bounce) { f->pan_anim = true; arm_heartbeat(); }
+      return;
+    }
+
+    if (f->pan_kind == PAN_SECTION) {
+      const int id = f->id;
+      // A widget below the section gets first refusal on the live drag (a
+      // LISTBOX inside a scrolling SECTION keeps scrolling itself).
+      if (changed && !momentum && (dx != 0.0 || dy != 0.0) &&
+          f->scroll_inner != 0 && f->scroll_inner != f->scroll_widget) {
+        bool horiz = false;
+        const int notch = pan_delta_to_notch(dx, dy, PAN_PX_PER_NOTCH,
+                                             f->line_accum_x, f->line_accum_y, horiz);
+        if (notch != 0) {
+          neui_event_t ev = {};
+          ev.type                     = NEUI_EVENT_MOUSE_WHEEL;
+          ev.data.wheel.delta         = notch;
+          ev.data.wheel.is_horizontal = horiz ? 1 : 0;
+          ev.data.wheel.buttonmap     = android_buttonmap(0, f->touch_meta, false);
+          if (s->dispatch_wheel_event(f->scroll_inner, &ev, f->scroll_widget)) return;
+          // Refused - but the dispatch ran client code: look the frame and
+          // the section up again.
+          if (!(f = find_frame(id))) return;
+        }
+      }
+      auto* sw = s->get_widget(f->scroll_widget);
+      SectionScrollState* st = sw ? sw->scroll_state_ptr() : nullptr;
+      const SectionLayout* L = sw ? sw->section_layout_ptr() : nullptr;
+      if (!st || !L) return;
+      const bool has_v = section_axis_has_v(st->axis);
+      const bool has_h = section_axis_has_h(st->axis);
+      ScrollWheelAction av{}, ah{};
+      const bool phase_signal = began || ended || momentum || momentum_ended;
+      if (has_v && (dy != 0.0 || phase_signal))
+        av = section_scroll_wheel_kinetic(*st, *L, pan_input(dy, began, changed, ended, momentum,
+                                                             momentum_ended), false);
+      if (has_h && (dx != 0.0 || phase_signal))
+        ah = section_scroll_wheel_kinetic(*st, *L, pan_input(dx, began, changed, ended, momentum,
+                                                             momentum_ended), true);
+      if (av.start_bounce || ah.start_bounce) { f->pan_anim = true; arm_heartbeat(); }
+      if (av.changed || ah.changed) {
+        s->invalidate_widget_rect(f->scroll_widget);
+        sw->notify_scroll_changed();   // client code: nothing of `f` after it
+      }
+      return;
+    }
+
+    if (f->pan_kind == PAN_LINE) {
+      // Whole notches of the live drag only; no momentum for line widgets
+      // (desktop wheel parity, as iOS).
+      if (!changed) return;
+      bool horiz = false;
+      const int notch = pan_delta_to_notch(dx, dy, PAN_PX_PER_NOTCH,
+                                           f->line_accum_x, f->line_accum_y, horiz);
+      if (notch == 0) return;
+      neui_event_t ev = {};
+      ev.type                     = NEUI_EVENT_MOUSE_WHEEL;
+      ev.data.wheel.delta         = notch;
+      ev.data.wheel.is_horizontal = horiz ? 1 : 0;
+      ev.data.wheel.buttonmap     = android_buttonmap(0, f->touch_meta, false);
+      s->dispatch_wheel_event(f->scroll_inner, &ev);
+    }
+  }
+
+  // One spring-back step of the latched target; true while it still moves.
+  bool pan_bounce_step(AndroidFrame* f)
+  {
+    using namespace neui_detail;
+    Session* s = f->session;
+    if (f->pan_kind == PAN_GRID) {
+      auto* hw = s->get_widget(f->scroll_widget);
+      GridModel* model = hw ? hw->grid_model_ptr() : nullptr;
+      if (!model) return false;
+      auto cfg = grid_read_config(hw->attrs.get());
+      GridViewport vp = grid_compute_viewport(*model, hw->width, hw->height,
+                                               cfg.row_h, cfg.header_h);
+      const bool more = grid_scroll_bounce_step(*model, vp, cfg.row_h);
+      s->invalidate_widget_rect(f->scroll_widget);
+      return more;
+    }
+    if (f->pan_kind == PAN_SECTION) {
+      auto* sw = s->get_widget(f->scroll_widget);
+      SectionScrollState* st = sw ? sw->scroll_state_ptr() : nullptr;
+      const SectionLayout* L = sw ? sw->section_layout_ptr() : nullptr;
+      if (!st || !L) return false;
+      const bool more_v = section_scroll_bounce_step(*st, *L, false);
+      const bool more_h = section_scroll_bounce_step(*st, *L, true);
+      s->invalidate_widget_rect(f->scroll_widget);
+      sw->notify_scroll_changed();
+      return more_v || more_h;
+    }
+    return false;   // line widgets have no spring-back
+  }
+
+  // A pan begins: a glide still running on the previous target ends (as a
+  // new touch stops a native scroll view), and a spring-back still running
+  // on a DIFFERENT target is handed to the wheel's bounce stepper so it
+  // settles instead of freezing over the edge.
+  void begin_pan(AndroidFrame* f, float x, float y)
+  {
+    const int id = f->id;
+    stop_fling(f);
+    if (!(f = find_frame(id))) return;
+    if (f->pan_anim && f->pan_kind == PAN_GRID) f->bouncing_grid_index = f->scroll_widget;
+    if (f->pan_anim && f->pan_kind == PAN_SECTION) f->bouncing_section_index = f->scroll_widget;
+    f->pan_anim     = false;
+    f->line_accum_x = 0.0;
+    f->line_accum_y = 0.0;
+    f->pan_ox = x;
+    f->pan_oy = y;
+    pick_pan_target(f, x, y);   // its wheel probe reaches client code
+    if (!(f = find_frame(id))) return;
+    if (f->pan_kind == PAN_GRID && f->bouncing_grid_index == f->scroll_widget)
+      f->bouncing_grid_index = 0;   // the new pan's phase_began takes it over
+    if (f->pan_kind == PAN_SECTION && f->bouncing_section_index == f->scroll_widget)
+      f->bouncing_section_index = 0;
+    if (f->pan_kind == PAN_NONE) return;
+    f->panning = true;
+    // The press under the finger never became one (a deferred target), but
+    // hover may have lit something: the content is about to move under it.
+    f->session->set_pressed(0);
+    f->session->set_hovered(0);   // MOUSE_LEAVE: client code
+    if (!(f = find_frame(id))) return;
+    feed_pan(f, 0.0, 0.0, true, false, false, false, false);
+  }
+
+  void end_pan(AndroidFrame* f, double vx, double vy, bool cancelled)
+  {
+    const int id = f->id;
+    if (f->pan_kind == PAN_NONE) return;
+    feed_pan(f, 0.0, 0.0, false, false, true, false, false);
+    if (!(f = find_frame(id))) return;
+    // Only a real release flings; an interrupted pan stops dead (iOS).
+    f->panning = false;
+    if (!cancelled && (f->pan_kind == PAN_GRID || f->pan_kind == PAN_SECTION) &&
+        f->fling.start(vx, vy)) {
+      f->fling_last_ms = now_ms();
+      f->pan_anim = true;
+      arm_heartbeat();
+      return;
+    }
+    const bool settling = pan_bounce_step(f);   // SCROLL_CHANGED: client code
+    if (!(f = find_frame(id))) return;
+    if (settling) { f->pan_anim = true; arm_heartbeat(); }
+    else          f->pan_kind = PAN_NONE;        // nothing in flight: unlatch
+  }
+
+  // A glide ends early (a new touch, pause): the kinetics hear its end as
+  // they would at the glide's natural end (momentum_ended), so they arm
+  // the spring-back if the content is over an edge; the latched target
+  // stays until that settles (step_pan unlatches it).
+  void stop_fling(AndroidFrame* f)
+  {
+    if (!f->fling.active) return;
+    const int id = f->id;
+    f->fling.stop();
+    feed_pan(f, 0.0, 0.0, false, false, false, true, true);
+    if (!(f = find_frame(id))) return;
+    f->pan_anim = true;    // one heartbeat step decides whether it still settles
+    arm_heartbeat();
+  }
+
+  // ---- Touch: performing the classifier's actions ---------------------------------
+
+  uint32_t touch_buttonmap(const AndroidFrame* f, bool held)
+  {
+    // The touch path's own button: the classifier decides left / right, the
+    // meta state adds the modifiers (a stylus barrel button does not turn a
+    // classified left press into a right one).
+    return neui_detail::android_buttonmap(0, f->touch_meta, false) | (held ? NEUI_MK_LBUTTON : 0u);
+  }
+
+  // Ends a left press with no CLICK: the pressed widget gets its UP, so a
+  // KNOB / SLIDER grab ends its GESTURE_BEGIN with a GESTURE_END - an
+  // automation host needs them paired, whatever ended the touch (ACTION_CANCEL,
+  // pause, the frame going). The web host's long press does the same.
+  // `bm`: the release's buttonmap; the touch path's own when omitted.
+  void end_press(AndroidFrame* f, float x, float y, int64_t bm_or_touch = -1)
+  {
+    Session* s = f->session;
+    const uint32_t pressed = s->_pressed_widget;
+    const uint32_t bm = bm_or_touch >= 0 ? static_cast<uint32_t>(bm_or_touch) : touch_buttonmap(f, false);
+    s->set_pressed(0);
+    if (pressed) send_mouse(s, NEUI_EVENT_MOUSE_BUTTON_UP, pressed, x, y, bm);   // `f` may be gone after
+  }
+
+  void perform_touch(AndroidFrame* f, const neui_detail::TouchActions& acts)
+  {
+    using neui_detail::TouchActionKind;
+    // Every dispatch below runs client code, which may close the frame
+    // (teardown deletes the AndroidFrame): the frame's own state is written
+    // BEFORE a dispatch, and the frame is looked up again by id after it.
+    const int id = f->id;
+    for (uint32_t k = 0; k < acts.count; ++k) {
+      if (!(f = find_frame(id)) || !f->session) return;   // a handler closed the frame
+      Session* s = f->session;
+      const auto& a = acts[k];
+      switch (a.kind) {
+        case TouchActionKind::MouseDown:
+        case TouchActionKind::DblClick: {
+          // A deferred tap comes whole: DOWN (or DBLCLICK), UP, CLICK at the
+          // release point.
+          const bool tap = k + 1 < acts.count && acts[k + 1].kind == TouchActionKind::MouseUp;
+          if (f->touch_combo) {
+            // The open combo list: a tap commits or closes it, nothing else.
+            if (tap) { k += 2; s->handle_combo_click(a.x, a.y); }
+            break;
+          }
+          const uint32_t hit = s->widget_at(a.x, a.y, f->widget_index);
+          if (tap && widget_id_of(s, hit) != a.target) {
+            // Lifted on another widget than it went down on: no tap (iOS).
+            f->gesture.tap_rejected();
+            k += 2;
+            break;
+          }
+          const uint32_t bm = touch_buttonmap(f, true);
+          s->set_focus(hit);     // FOCUS events: client code
+          s->set_pressed(hit);
+          send_mouse(s, a.kind == TouchActionKind::DblClick ? NEUI_EVENT_MOUSE_BUTTON_DBLCLICK
+                                                           : NEUI_EVENT_MOUSE_BUTTON_DOWN,
+                     hit, a.x, a.y, bm);
+          break;
+        }
+        case TouchActionKind::MouseMove: {
+          uint32_t target = s->_pressed_widget;
+          if (target == 0) target = s->widget_at(a.x, a.y, f->widget_index);
+          send_mouse(s, NEUI_EVENT_MOUSE_MOVE, target, a.x, a.y, touch_buttonmap(f, true));
+          break;
+        }
+        case TouchActionKind::MouseUp: {
+          if (f->touch_combo) break;
+          const uint32_t hit     = s->widget_at(a.x, a.y, f->widget_index);
+          const uint32_t pressed = s->_pressed_widget;
+          const uint32_t bm      = touch_buttonmap(f, false);
+          f->up_hit     = hit;
+          f->up_pressed = pressed;
+          s->set_pressed(0);
+          // A finger's release belongs to its press (an implicit capture):
+          // the UP goes to the pressed widget even when the finger strayed off
+          // it, or a KNOB dragged past its edge would never hear the release -
+          // a touch has no later hover move to end the grab, as a mouse does.
+          send_mouse(s, NEUI_EVENT_MOUSE_BUTTON_UP, pressed ? pressed : hit, a.x, a.y, bm);
+          break;
+        }
+        case TouchActionKind::Click: {
+          if (f->touch_combo) break;
+          const uint32_t hit = f->up_hit, pressed = f->up_pressed;
+          const uint32_t bm  = touch_buttonmap(f, false);
+          f->up_hit = f->up_pressed = 0;
+          // CLICK only when the release lands on the pressed widget, as on
+          // every desktop host.
+          if (hit != 0 && hit == pressed && s->get_widget(hit))
+            send_mouse(s, NEUI_EVENT_MOUSE_BUTTON_CLICK, hit, a.x, a.y, bm);
+          break;
+        }
+        case TouchActionKind::RButtonDown: {
+          if (f->touch_combo) break;
+          const uint32_t hit = s->widget_at(a.x, a.y, f->widget_index);
+          f->up_hit = hit;
+          send_mouse(s, NEUI_EVENT_MOUSE_RBUTTON_DOWN, hit, a.x, a.y,
+                     neui_detail::android_buttonmap(0, f->touch_meta, false) | NEUI_MK_RBUTTON);
+          break;
+        }
+        case TouchActionKind::RButtonUp: {
+          if (f->touch_combo) break;
+          const uint32_t hit = f->up_hit;
+          const uint32_t bm  = neui_detail::android_buttonmap(0, f->touch_meta, false);
+          f->up_hit = 0;
+          // The DOWN may have opened a menu that took the widget away.
+          if (hit && s->get_widget(hit)) send_mouse(s, NEUI_EVENT_MOUSE_RBUTTON_UP, hit, a.x, a.y, bm);
+          break;
+        }
+        case TouchActionKind::CancelPress:
+          end_press(f, a.x, a.y);
+          break;
+        case TouchActionKind::ScrollBegin:
+          begin_pan(f, a.x, a.y);
+          break;
+        case TouchActionKind::ScrollDelta:
+          if (f->pan_kind != PAN_NONE) feed_pan(f, a.dx, a.dy, false, true, false, false, false);
+          break;
+        case TouchActionKind::ScrollEnd:
+          end_pan(f, a.vx, a.vy, a.cancelled);
+          break;
+      }
+    }
+  }
+
+  // Ends whatever input is in flight without a click (pause, Home, a
+  // rotation's cancelled touch is ACTION_CANCEL already): the classifier
+  // forgets the gesture, a press ends with its UP (end_press), a pan stops
+  // dead, the hover goes, the mouse buttons count as released. Modifier
+  // state is not kept anywhere: every event carries its own meta state.
+  void reset_input(AndroidFrame* f)
+  {
+    const int id = f->id;
+    const bool pressed = f->session && f->session->_pressed_widget != 0;
+    f->gesture.reset();
+    f->touch_overlay = false;
+    f->touch_combo   = false;
+    f->mouse_buttons = 0;
+    f->swallow_release = false;
+    if (f->panning) end_pan(f, 0.0, 0.0, /*cancelled*/true);   // the finger's pan, dead
+    else            stop_fling(f);                               // or its glide
+    if (!(f = find_frame(id))) return;
+    if (!f->session) return;
+    if (pressed) {
+      end_press(f, -1.0f, -1.0f);
+      if (!(f = find_frame(id))) return;
+    }
+    f->session->set_hovered(0);
+  }
+
+  void handle_touch(AndroidFrame* f, const Record& r)
+  {
+    using namespace neui_detail;
+    Session* s = f->session;
+    TouchSample smp;
+    switch (r.i[0]) {
+      case AMOTION_EVENT_ACTION_DOWN:
+      case AMOTION_EVENT_ACTION_POINTER_DOWN: smp.phase = TouchPhase::Down;   break;
+      case AMOTION_EVENT_ACTION_UP:
+      case AMOTION_EVENT_ACTION_POINTER_UP:   smp.phase = TouchPhase::Up;     break;
+      case AMOTION_EVENT_ACTION_MOVE:         smp.phase = TouchPhase::Move;   break;
+      case AMOTION_EVENT_ACTION_CANCEL:       smp.phase = TouchPhase::Cancel; break;
+      default: return;
+    }
+    const float d = f->density > 0.0f ? f->density : 1.0f;
+    smp.pointer_id = r.i[1];
+    smp.x          = r.a / d;
+    smp.y          = r.b / d;
+    smp.time_ms    = r.t > 0 ? static_cast<uint64_t>(r.t) : 0u;
+    smp.tool       = (r.i[2] == AMOTION_EVENT_TOOL_TYPE_STYLUS ||
+                      r.i[2] == AMOTION_EVENT_TOOL_TYPE_ERASER) ? TouchTool::Stylus : TouchTool::Finger;
+    smp.new_stream = r.i[5] != 0;
+    f->touch_meta  = static_cast<uint32_t>(r.i[4]);
+
+    if (smp.new_stream && smp.phase == TouchPhase::Down) {
+      // A new touch stops a glide (as a native scroll view does) and decides
+      // whether this stream belongs to an overlay. Pre-checks in the desktop
+      // order: popup menu, toast, menubar; an open combo list takes the
+      // stream for itself.
+      const int id = f->id;
+      stop_fling(f);
+      if (!(f = find_frame(id))) return;
+      f->touch_overlay = false;
+      f->touch_combo   = false;
+      // A stream whose UP was lost is still tracked by the classifier: an
+      // overlay taking this DOWN must not leave it pressed (the classifier
+      // ends it itself when it gets the DOWN, rule 1).
+      auto end_stale = [&]() {
+        if (!f->gesture.active()) return true;
+        const auto stale = f->gesture.feed(TouchSample{ TouchPhase::Cancel, smp.pointer_id, smp.x,
+                                                        smp.y, smp.time_ms, smp.tool, false });
+        perform_touch(f, stale);
+        return (f = find_frame(id)) != nullptr;
+      };
+      if (s->_popup_active) {
+        if (!end_stale()) return;
+        s->handle_popup_click(smp.x, smp.y);
+        if ((f = find_frame(id))) f->touch_overlay = true;
+        return;
+      }
+      if (s->handle_toast_click(f->widget_index, smp.x, smp.y) ||
+          s->handle_menubar_click(f->widget_index, smp.x, smp.y)) {
+        if ((f = find_frame(id)) && end_stale()) f->touch_overlay = true;
+        return;
+      }
+      if (!(f = find_frame(id))) return;
+      if (s->_open_combo != 0) f->touch_combo = true;
+    } else if (f->touch_overlay) {
+      return;   // the rest of a stream an overlay took
+    }
+
+    TouchTargetTraits traits;
+    if (f->gesture.wants_traits(smp)) {
+      if (f->touch_combo) {
+        traits.immediate_down = false;
+        traits.can_pan        = true;
+        traits.target         = 0xFFFFFFFEu;   // the list: one target for the whole overlay
+      } else {
+        const uint32_t hit = s->widget_at(smp.x, smp.y, f->widget_index);
+        auto* hw = hit ? s->get_widget(hit) : nullptr;
+        traits.immediate_down = hw && touch_immediate_down_type(hw->type);
+        traits.can_pan        = !traits.immediate_down && could_pan(s, hit);
+        traits.target         = hw ? hw->widget_id : 0u;
+      }
+    }
+    const auto acts = f->gesture.feed(smp, traits);
+    if (acts.count) perform_touch(f, acts);
+  }
+
+  // ---- Mouse (mirrors platform_web.cpp pointer_*, which mirrors Linux) ------------
+
+  void mouse_move(AndroidFrame* f, float lx, float ly, uint32_t bm)
+  {
+    Session* s = f->session;
+    if (s->_pressed_widget != 0 && (f->mouse_buttons & neui_detail::android_input::kButtonPrimary))
+      bm |= NEUI_MK_LBUTTON;
+    if (s->_popup_active) { s->handle_popup_hover(lx, ly); return; }
+    if (s->_menu_open) {
+      if (s->handle_menubar_hover(f->widget_index, lx, ly)) return;
+    } else if (s->handle_menubar_band_hover(f->widget_index, lx, ly)) {
+      return;   // hovering the closed band: highlight only
+    }
+    if (s->handle_combo_scroll_drag(ly)) return;
+    if (s->handle_combo_hover(lx, ly)) return;
+    const uint32_t hit = s->widget_at(lx, ly, f->widget_index);
+    s->set_hovered(hit);
+    uint32_t target = hit;
+    if (s->_pressed_widget != 0 && (bm & NEUI_MK_LBUTTON))
+      target = s->_pressed_widget;   // drags go to the pressed widget
+    send_mouse(s, NEUI_EVENT_MOUSE_MOVE, target, lx, ly, bm);
+  }
+
+  void mouse_leave(AndroidFrame* f)
+  {
+    Session* s = f->session;
+    if (s->_pressed_widget != 0) return;   // a drag continues outside
+    if (s->_menu_band_hover != 0) { s->_menu_band_hover = 0; f->needs_paint = true; }
+    s->set_hovered(0);   // MOUSE_LEAVE: client code, last
+  }
+
+  // button: 0 primary, 1 secondary, 2 tertiary.
+  void mouse_down(AndroidFrame* f, int button, float lx, float ly, uint32_t bm, uint64_t t_ms)
+  {
+    Session* s = f->session;
+    if (button == 0) {
+      f->swallow_release = false;
+      s->tree_popup_discard_pending_release();
+      if (s->_popup_active) { s->handle_popup_click(lx, ly); return; }
+      if (s->handle_toast_click(f->widget_index, lx, ly)) return;
+      if (s->handle_combo_click(lx, ly)) return;
+      const int id = f->id;
+      // A menu pick dispatches its command synchronously (File > Exit may
+      // close this very frame): look the frame up again.
+      if (s->handle_menubar_click(f->widget_index, lx, ly)) {
+        if ((f = find_frame(id))) f->swallow_release = true;
+        return;
+      }
+      const double t = static_cast<double>(t_ms);
+      const bool dbl = (t - f->last_click_ms <= 400.0) &&
+                       std::fabs(lx - f->last_click_x) <= 4.0f &&
+                       std::fabs(ly - f->last_click_y) <= 4.0f;
+      f->last_click_ms = t;
+      f->last_click_x  = lx;
+      f->last_click_y  = ly;
+      const uint32_t hit = s->widget_at(lx, ly, f->widget_index);
+      if (dbl) {
+        f->last_click_ms = -1.0e9;   // a 3rd press starts a fresh single click
+        send_mouse(s, NEUI_EVENT_MOUSE_BUTTON_DBLCLICK, hit, lx, ly, bm | NEUI_MK_LBUTTON);
+        return;
+      }
+      s->set_focus(hit);
+      s->set_pressed(hit);
+      send_mouse(s, NEUI_EVENT_MOUSE_BUTTON_DOWN, hit, lx, ly, bm | NEUI_MK_LBUTTON);
+      return;
+    }
+    if (button == 1) {
+      if (s->_popup_active) { s->handle_popup_click(lx, ly); return; }
+      if (s->_menu_open) { s->close_menubar_menu(); return; }
+      const uint32_t hit = s->widget_at(lx, ly, f->widget_index);
+      send_mouse(s, NEUI_EVENT_MOUSE_RBUTTON_DOWN, hit, lx, ly, bm | NEUI_MK_RBUTTON);
+    }
+    // Tertiary: no PRIMARY selection to paste on Android.
+  }
+
+  // `bm` is the state AFTER the release, as on every platform.
+  void mouse_up(AndroidFrame* f, int button, float lx, float ly, uint32_t bm)
+  {
+    Session* s = f->session;
+    if (button == 0) {
+      if (s->tree_popup_take_release()) return;
+      if (s->popup_take_release()) return;
+      if (f->swallow_release) { f->swallow_release = false; return; }
+      if (s->_combo_sb_dragging) { s->_combo_sb_dragging = false; return; }
+      const uint32_t hit     = s->widget_at(lx, ly, f->widget_index);
+      const uint32_t pressed = s->_pressed_widget;
+      s->set_pressed(0);
+      if (hit == 0) return;
+      auto* hw = s->get_widget(hit);
+      if (!hw) return;
+      neui_event_t ev = {};
+      ev.data.mouse.widget    = { hw->widget_id };
+      ev.data.mouse.x         = static_cast<int>(lx);
+      ev.data.mouse.y         = static_cast<int>(ly);
+      ev.data.mouse.buttonmap = bm;
+      ev.type = NEUI_EVENT_MOUSE_BUTTON_UP;
+      s->dispatch_mouse_event(hit, &ev);
+      if (hit == pressed) {   // CLICK only when up lands on the pressed widget
+        ev.type = NEUI_EVENT_MOUSE_BUTTON_CLICK;
+        s->dispatch_mouse_event(hit, &ev);
+      }
+      return;
+    }
+    if (button == 1) {
+      if (s->tree_popup_take_release()) return;
+      if (s->popup_take_release()) return;
+      const uint32_t hit = s->widget_at(lx, ly, f->widget_index);
+      send_mouse(s, NEUI_EVENT_MOUSE_RBUTTON_UP, hit, lx, ly, bm);
+    }
+  }
+
+  // A mouse record: the button state's transitions become presses /
+  // releases, everything else a move. A press of the first button arrives
+  // as ACTION_DOWN, further ones as ACTION_BUTTON_PRESS; comparing states
+  // reads both the same way (and a DOWN injected with no button state is the
+  // primary button, as `adb shell input mouse tap` sends it on some releases).
+  void handle_mouse(AndroidFrame* f, const Record& r)
+  {
+    using namespace neui_detail;
+    const int id = f->id;
+    const float d = f->density > 0.0f ? f->density : 1.0f;
+    const float lx = r.a / d, ly = r.b / d;
+    const uint32_t meta = static_cast<uint32_t>(r.i[4]);
+    const auto mb = android_mouse_buttons(r.i[0], static_cast<uint32_t>(r.i[3]));
+    const uint32_t now_b = mb.buttons;
+    const uint32_t was = f->mouse_buttons;
+    if (mb.cancel) {
+      // Cancelled: the press ends with its UP and no CLICK (end_press), a
+      // right press simply ends, a swallowed release is forgotten.
+      f->mouse_buttons   = 0;
+      f->swallow_release = false;
+      if ((was & android_input::kButtonPrimary) && f->session->_pressed_widget != 0)
+        end_press(f, lx, ly, android_buttonmap(0, meta, false));
+      return;
+    }
+    // Moves first, so a press lands where the pointer now is.
+    if (r.i[0] == AMOTION_EVENT_ACTION_MOVE) {
+      f->mouse_buttons = now_b;
+      mouse_move(f, lx, ly, android_buttonmap(now_b, meta, false));
+      return;
+    }
+    static const uint32_t order[3] = { android_input::kButtonPrimary, android_input::kButtonSecondary,
+                                       android_input::kButtonTertiary };
+    for (int b = 0; b < 3; ++b) {
+      if (!(f = find_frame(id))) return;
+      const uint32_t bit = order[b];
+      if ((now_b & bit) && !(was & bit)) {
+        f->mouse_buttons |= bit;
+        mouse_down(f, b, lx, ly, android_buttonmap(f->mouse_buttons, meta, false),
+                   r.t > 0 ? static_cast<uint64_t>(r.t) : now_ms());
+      } else if (!(now_b & bit) && (was & bit)) {
+        f->mouse_buttons &= ~bit;
+        mouse_up(f, b, lx, ly, android_buttonmap(f->mouse_buttons, meta, false));
+      }
+    }
+  }
+
+  void handle_hover(AndroidFrame* f, const Record& r)
+  {
+    const float d = f->density > 0.0f ? f->density : 1.0f;
+    if (r.i[0] == AMOTION_EVENT_ACTION_HOVER_EXIT) {
+      // Also what Android sends when a button goes down (the hover ends, a
+      // press begins): the press re-hovers through its own moves.
+      mouse_leave(f);
+      return;
+    }
+    f->mouse_buttons = 0;   // hovering: nothing is held
+    mouse_move(f, r.a / d, r.b / d,
+               neui_detail::android_buttonmap(0, static_cast<uint32_t>(r.i[4]), false));
+  }
+
+  // ---- Wheel (mirrors platform_linux.cpp feed_scroll) ---------------------------
+
+  int take_lines(double& accum, double notches)
+  {
+    accum += notches;
+    const int lines = static_cast<int>(accum);   // toward zero
+    accum -= lines;
+    return lines;
+  }
+
+  void section_kinetic_wheel(AndroidFrame* f, uint32_t sec_idx, double dv, double dh)
+  {
+    using namespace neui_detail;
+    auto* sw = f->session->get_widget(sec_idx);
+    SectionScrollState* st = sw ? sw->scroll_state_ptr() : nullptr;
+    const SectionLayout* L = sw ? sw->section_layout_ptr() : nullptr;
+    if (!st || !L) return;
+    const bool has_v = section_axis_has_v(st->axis);
+    const bool has_h = section_axis_has_h(st->axis);
+    // A horizontal-only section takes a pure vertical wheel.
+    if (!has_v && has_h && dh == 0.0 && dv != 0.0) { dh = dv; dv = 0.0; }
+    const int mode = section_read_kinetics_mode(sw->attrs.get());
+    const bool smooth = scroll_kinetics_smooth_enabled(mode, /*platform_default_smooth=*/true);
+    bool changed = false, start_bounce = false;
+    if (smooth) {
+      ScrollWheelAction av{}, ah{};
+      if (has_v && dv != 0.0) {
+        ScrollWheelInput in; in.precise = true; in.delta_px = dv;
+        av = section_scroll_wheel_kinetic(*st, *L, in, false);
+      }
+      if (has_h && dh != 0.0) {
+        ScrollWheelInput in; in.precise = true; in.delta_px = dh;
+        ah = section_scroll_wheel_kinetic(*st, *L, in, true);
+      }
+      changed      = av.changed      || ah.changed;
+      start_bounce = av.start_bounce || ah.start_bounce;
+    } else {
+      if (has_v && dv != 0.0 && section_scroll_step_px(*st, *L, dv, false)) changed = true;
+      if (has_h && dh != 0.0 && section_scroll_step_px(*st, *L, dh, true))  changed = true;
+    }
+    if (start_bounce) { f->bouncing_section_index = sec_idx; arm_heartbeat(); }
+    // SCROLL_CHANGED reaches client code: nothing of `f` after it.
+    if (changed) { f->session->invalidate_widget_rect(sec_idx); sw->notify_scroll_changed(); }
+  }
+
+  // dv / dh: notches (+dv = up, +dh = left), from android_wheel_notches.
+  // is_flipped stays 0: Android applies a reverse-scrolling preference (where
+  // a device offers one) before the event reaches the app and does not say
+  // so, like win32 and libinput (see events.h).
+  void feed_wheel(AndroidFrame* f, float lx, float ly, double dv, double dh, uint32_t mk)
+  {
+    using namespace neui_detail;
+    Session* s = f->session;
+    const int id = f->id;
+    if (s->_tree_popup_active) return;
+    if (s->popup_gate_wheel(f->widget_index)) return;
+    const int vline = take_lines(f->scroll_v_accum, dv);
+    const int hline = take_lines(f->scroll_h_accum, dh);
+    if (s->_open_combo && vline != 0 && s->handle_combo_wheel(lx, ly, vline)) return;
+
+    const uint32_t hit = s->widget_at(lx, ly, f->widget_index);
+    if (hit == 0) return;
+    auto* hw = s->get_widget(hit);
+    if (!hw) return;
+
+    if (GridModel* model = hw->grid_model_ptr()) {
+      auto cfg = grid_read_config(hw->attrs.get());
+      if (grid_smooth_enabled(cfg, /*platform_default_smooth=*/true)) {
+        GridViewport vp = grid_compute_viewport(*model, hw->width, hw->height,
+                                                 cfg.row_h, cfg.header_h);
+        GridWheelInput in;
+        in.precise  = true;
+        in.delta_px = dv * static_cast<double>(ANDROID_WHEEL_LINES) * cfg.row_h;
+        GridWheelAction act = grid_scroll_wheel(*model, vp, cfg.row_h, in);
+        if (act.changed) s->invalidate_widget_rect(hit);
+        if (act.start_bounce) { f->bouncing_grid_index = hit; arm_heartbeat(); }
+        return;
+      }
+    }
+
+    neui_event_t ev = {};
+    ev.type                 = NEUI_EVENT_MOUSE_WHEEL;
+    ev.data.wheel.x         = static_cast<int>(lx);
+    ev.data.wheel.y         = static_cast<int>(ly);
+    ev.data.wheel.buttonmap = mk;
+    const uint32_t sec_idx = find_scrolling_section(s, hit);
+    if (sec_idx != 0) {
+      if (hit != sec_idx) {
+        if (vline != 0) {
+          ev.data.wheel.delta = vline; ev.data.wheel.is_horizontal = 0;
+          if (s->dispatch_wheel_event(hit, &ev, sec_idx)) return;
+        }
+        if (hline != 0) {
+          ev.data.wheel.delta = hline; ev.data.wheel.is_horizontal = 1;
+          if (s->dispatch_wheel_event(hit, &ev, sec_idx)) return;
+        }
+      }
+      const double line_px = static_cast<double>(ANDROID_WHEEL_LINES) * SECTION_WHEEL_LINE_PX;
+      // The bubble above ran client code: the frame may be gone.
+      if (!(f = find_frame(id))) return;
+      section_kinetic_wheel(f, sec_idx, dv * line_px, dh * line_px);
+      return;
+    }
+    if (vline != 0) {
+      ev.data.wheel.delta = vline; ev.data.wheel.is_horizontal = 0;
+      s->dispatch_wheel_event(hit, &ev);
+    }
+    if (hline != 0 && s->get_widget(hit)) {
+      ev.data.wheel.delta = hline; ev.data.wheel.is_horizontal = 1;
+      s->dispatch_wheel_event(hit, &ev);
+    }
+  }
+
+  void handle_scroll(AndroidFrame* f, const Record& r)
+  {
+    const uint32_t meta = static_cast<uint32_t>(r.i[4]);
+    const auto w = neui_detail::android_wheel_notches(r.c, r.d, meta);
+    if (w.dv == 0.0 && w.dh == 0.0) return;
+    const float d = f->density > 0.0f ? f->density : 1.0f;
+    feed_wheel(f, r.a / d, r.b / d, w.dv, w.dh,
+               neui_detail::android_buttonmap(static_cast<uint32_t>(r.i[3]), meta, false));
+  }
+
+  // ---- Keyboard (mirrors platform_linux.cpp dispatch_key_press / _release) --------
+
+  void send_char(Session* s, uint32_t cp, uint32_t mods)
+  {
+    const uint32_t fw = s->_focused_widget;
+    if (fw == 0 || !s->_widgets.exists(fw)) return;
+    auto& wd = s->_widgets[fw];
+    bool consumed = false;
+    if (wd.emit_events) {
+      neui_event_t ev = {};
+      ev.type     = NEUI_EVENT_KEYCHAR;
+      ev.data.key = { { wd.widget_id }, cp, mods };
+      consumed = s->dispatch_event(&ev);
+    }
+    if (!consumed) s->handle_input_key(NEUI_EVENT_KEYCHAR, cp, mods);
+  }
+
+  void handle_key(AndroidFrame* f, const Record& r)
+  {
+    // Only the Session and the frame's index from here: the gates below run
+    // client code, which may close the frame.
+    Session* s = f->session;
+    const uint32_t frame_index = f->widget_index;
+    const bool down = r.i[0] == AKEY_EVENT_ACTION_DOWN;
+    const auto plan = neui_detail::android_key_plan(down, static_cast<uint32_t>(r.i[4]), r.i[1],
+                                                    r.i[2], static_cast<uint32_t>(r.i[3]));
+    if (plan.drop) return;
+    const uint32_t key = plan.key, mods = plan.mods;
+    if (!down) {
+      if (key == 0) return;
+      // The release peer of the KEYDOWN gate.
+      if (s->popup_gate_key(NEUI_EVENT_KEYUP, key, mods)) return;
+      const uint32_t fw = s->_focused_widget;
+      if (fw == 0 || !s->_widgets.exists(fw)) return;
+      auto& wd = s->_widgets[fw];
+      if (!wd.emit_events) return;
+      neui_event_t ev = {};
+      ev.type     = NEUI_EVENT_KEYUP;
+      ev.data.key = { { wd.widget_id }, key, mods };
+      s->dispatch_event(&ev);
+      return;
+    }
+    if (key != 0) {
+      if (s->handle_tree_popup_key(key)) return;
+      if (s->popup_gate_key(NEUI_EVENT_KEYDOWN, key, mods)) return;
+      if (s->_popup_active && s->handle_popup_key(key)) return;
+      // Tab cycles logical focus.
+      if (key == NEUI_KEY_TAB) {
+        s->focus_next(!(mods & NEUI_KMOD_SHIFT), frame_index);
+        return;
+      }
+      // An open in-frame menubar captures the keyboard.
+      if (s->_menu_open) { s->handle_menubar_key(key, mods); return; }
+      // Menubar accelerators.
+      if (s->try_menubar_accel(key, mods, frame_index)) return;
+      // KEYDOWN: client first (focused widget), then the widget's on_keydown.
+      const uint32_t fw = s->_focused_widget;
+      if (fw != 0 && s->_widgets.exists(fw)) {
+        auto& wd = s->_widgets[fw];
+        bool consumed = false;
+        if (wd.emit_events) {
+          neui_event_t ev = {};
+          ev.type     = NEUI_EVENT_KEYDOWN;
+          ev.data.key = { { wd.widget_id }, key, mods };
+          consumed = s->dispatch_event(&ev);
+        }
+        if (!consumed) s->handle_input_key(NEUI_EVENT_KEYDOWN, key, mods);
+      }
+    }
+    if (plan.ch == 0) return;
+    // A client handler that opened a popup on this very keystroke: its
+    // character must not land in the owner behind it (as on Linux).
+    if (s->popup_diverts_keys()) return;
+    send_char(s, plan.ch, mods);
+  }
+
+  // ---- Back ---------------------------------------------------------------------------
+
+  // The system Back, for the frame the Activity shows. Stage 4 puts in front:
+  //   1. an open popup menu / tree popup / popup surface is dismissed;
+  //   2. else the top DIALOG is closed (its APP_QUIT veto applies);
+  // and only then the frame's own close request below. Until then an open
+  // in-frame menu or combo list is the one thing Back dismisses first.
+  void handle_back(AndroidFrame* f)
+  {
+    Session* s = f->session;
+    if (s->_menu_open) { s->close_menubar_menu(); return; }
+    if (s->_open_combo != 0) { f->needs_paint = true; s->close_combo(); return; }
+    // A close request with the APP_QUIT veto: an allowed close of the last
+    // APPWINDOW ends run(), main() returns and the Activity finishes.
+    handle_close(f);
+  }
+
+  // ---- Configuration ---------------------------------------------------------------
+
+  void apply_font_scale(float scale)
+  {
+    if (!(scale > 0.0f) || !std::isfinite(scale)) scale = 1.0f;
+    if (scale == g_font_scale) return;
+    g_font_scale = scale;
+    // The painted widgets' default text and row metrics follow the system
+    // font scale - the role Dynamic Type plays on iOS (painted_ui_scale). At
+    // the default scale (1.0) this is the desktop's 12 px body, not
+    // Android's 14 sp: the examples are laid out for it (see the Stage 3
+    // results in plans/android-host.md).
+    neui_detail::painted_ui_scale() = scale;
+    std::vector<int> ids;
+    for (auto& kv : frames()) ids.push_back(kv.first);
+    for (int id : ids) {
+      AndroidFrame* f = find_frame(id);
+      if (!f) continue;
+      f->needs_paint = true;
+      dispatch_metrics_changed(f);
+    }
+  }
+
+  void handle_config(const Record& r)
+  {
+    // Night mode: the default dark / light palette, broadcast from here (the
+    // neui thread) so every following-the-system frame repaints.
+    if (neui_detail::theme_apply_android_night(r.a != 0.0f))
+      neui_detail::broadcast_theme_change();
+    apply_font_scale(r.b);
+    const bool reduced = r.c == 0.0f;
+    if (reduced != g_reduced_motion) {
+      g_reduced_motion = reduced;
+      // The clock reads it at its next tick; a repaint gets it there.
+      for (auto& kv : frames()) kv.second->needs_paint = true;
+    }
+    if (r.d > 0.0f) {
+      std::vector<int> ids;
+      for (auto& kv : frames()) ids.push_back(kv.first);
+      for (int id : ids) {
+        AndroidFrame* f = find_frame(id);
+        if (f && f->target && f->px_w && f->px_h) apply_geometry(f, f->px_w, f->px_h, r.d);
+      }
+    }
+  }
+
   // ---- The queue -------------------------------------------------------------------
 
   void drain_pipe()
@@ -470,6 +1721,14 @@ namespace
     if (g_pipe[0] < 0) return;
     char buf[64];
     while (read(g_pipe[0], buf, sizeof buf) > 0) {}
+  }
+
+  void for_each_frame(void (*fn)(AndroidFrame*))
+  {
+    std::vector<int> ids;
+    for (auto& kv : frames()) ids.push_back(kv.first);
+    for (int id : ids)
+      if (AndroidFrame* f = find_frame(id)) fn(f);
   }
 
   void drain_queue()
@@ -484,22 +1743,39 @@ namespace
       }
       switch (r.type) {
         case EV_PAUSE:
-          break;   // the surface callbacks say what matters for painting
+          // Whatever was pressed or panning ends here, without a click.
+          for_each_frame(reset_input);
+          break;
         case EV_RESUME:
           for (auto& kv : frames()) kv.second->needs_paint = true;
           break;
+        case EV_STOP:
+          g_stopped = true;
+          break;
+        case EV_START: {
+          g_stopped = false;
+          // A timer that came due while stopped fires once, now (the
+          // TimerTable does not catch up), and the session clock resumes.
+          const uint64_t now = now_ms();
+          for (auto& kv : client_timer_sessions())
+            if (kv.second.next_ms < now) kv.second.next_ms = now;
+          for (auto& kv : frames())
+            if (kv.second->clock_anim || kv.second->toast_anim) arm_heartbeat();
+          break;
+        }
         case EV_DESTROY:
           close_all_frames();
           break;
-        case EV_DENSITY: {
-          std::vector<int> ids;
-          for (auto& kv : frames()) ids.push_back(kv.first);
-          for (int id : ids) {
-            AndroidFrame* f = find_frame(id);
-            if (f && f->target && f->px_w && f->px_h) apply_geometry(f, f->px_w, f->px_h, r.a);
-          }
+        case EV_CONFIG:
+          handle_config(r);
           break;
-        }
+        case EV_INSETS:
+          g_insets_px[0] = static_cast<int>(r.a);
+          g_insets_px[1] = static_cast<int>(r.b);
+          g_insets_px[2] = static_cast<int>(r.c);
+          g_insets_px[3] = static_cast<int>(r.d);
+          for_each_frame(apply_insets);
+          break;
         default: {
           AndroidFrame* f = find_frame(r.frame);
           if (!f || !f->session) break;   // the frame is gone (or never was)
@@ -509,6 +1785,7 @@ namespace
               f->has_surface = true;
               f->dropped_in_a_row = 0;
               apply_geometry(f, static_cast<uint32_t>(r.a), static_cast<uint32_t>(r.b), r.c);
+              if ((f = find_frame(r.frame)) && (f->clock_anim || f->toast_anim)) arm_heartbeat();
               break;
             case EV_SURFACE_LOST:
               f->has_surface = false;
@@ -520,9 +1797,18 @@ namespace
               } else {
                 s->_os_focused = false;
                 s->close_menubar_menu();
+                if ((f = find_frame(r.frame))) mouse_leave(f);
               }
-              f->needs_paint = true;
+              if ((f = find_frame(r.frame))) f->needs_paint = true;
               break;
+            case EV_BACK:
+              handle_back(f);
+              break;
+            case EV_TOUCH:  handle_touch(f, r);  break;
+            case EV_MOUSE:  handle_mouse(f, r);  break;
+            case EV_HOVER:  handle_hover(f, r);  break;
+            case EV_SCROLL: handle_scroll(f, r); break;
+            case EV_KEY:    handle_key(f, r);    break;
             default: break;
           }
           break;
@@ -555,7 +1841,7 @@ namespace
     }
   }
 
-  // ---- Metrics seam ------------------------------------------------------------------
+  // ---- Metrics seams ------------------------------------------------------------------
 
   // NEUI_API_METRICS text width through Android's own shaping (the desktop
   // default is an average-glyph estimate).
@@ -572,6 +1858,45 @@ namespace
     const float w = be->measure_text(ctx, text, -1, size_px);
     be->pop_font(ctx);
     return static_cast<int>(std::ceil(w));
+  }
+
+  // NEUI_API_METRICS::safe_area_insets: the system bars and the cutout the
+  // frame is drawn under. `top` is the whole top inset - status bar plus an
+  // in-frame menubar band - so it matches get_client_rect, as on iOS; left /
+  // right / bottom are the bars and cutout as they are, reported and not
+  // subtracted. True only for a frame this platform layer owns (the seams
+  // are a registry, metrics.h).
+  bool metrics_safe_area_android(neui_session_t session, neui_widget_t frame,
+                                 int* left, int* top, int* right, int* bottom)
+  {
+    Session* s = session_by_id(session.session);
+    if (!s) return false;
+    const uint32_t idx = frame.id & 0xffff;
+    if (!s->_widgets.exists(idx)) return false;
+    auto& fw = s->_widgets[idx];
+    if (!fw.is_frame() || !fw.native_handle) return false;
+    auto* f = static_cast<AndroidFrame*>(fw.native_handle);
+    if (left)   *left   = f->ins_l;
+    if (top)    *top    = s->frame_top_inset(idx);
+    if (right)  *right  = f->ins_r;
+    if (bottom) *bottom = f->ins_b;
+    return true;
+  }
+
+  // ---- APK assets -------------------------------------------------------------------
+
+  bool read_asset(const char* path, std::string& out)
+  {
+    out.clear();
+    std::string name;
+    if (!g_assets || !neui_detail::android_asset_name(path, name)) return false;
+    AAsset* a = AAssetManager_open(g_assets, name.c_str(), AASSET_MODE_BUFFER);
+    if (!a) return false;
+    const off64_t len = AAsset_getLength64(a);
+    const void* buf = len > 0 ? AAsset_getBuffer(a) : nullptr;
+    if (buf) out.assign(static_cast<const char*>(buf), static_cast<size_t>(len));
+    AAsset_close(a);
+    return !out.empty();
   }
 
   // ---- Frame creation --------------------------------------------------------------
@@ -599,6 +1924,12 @@ namespace
       __android_log_print(ANDROID_LOG_WARN, k_tag,
                           "frame %d has no surface (one top-level frame per Activity)", f->id);
     f->density = bridge_density();
+    if (f->target) {
+      f->ins_l = neui_detail::android_px_to_dp_cover(g_insets_px[0], f->density);
+      f->ins_t = neui_detail::android_px_to_dp_cover(g_insets_px[1], f->density);
+      f->ins_r = neui_detail::android_px_to_dp_cover(g_insets_px[2], f->density);
+      f->ins_b = neui_detail::android_px_to_dp_cover(g_insets_px[3], f->density);
+    }
     wd.native_handle = f;
     wd.dpi = dpi_for(f->density);
 
@@ -635,7 +1966,12 @@ namespace
     m_density       = e->GetStaticMethodID(g_bridge, "density", "()F");
     m_set_title     = e->GetStaticMethodID(g_bridge, "setTitle", "(Ljava/lang/String;)V");
     m_main_returned = e->GetStaticMethodID(g_bridge, "onMainReturned", "(I)V");
-    if (!m_attach || !m_detach || !m_density || !m_set_title || !m_main_returned) {
+    m_night         = e->GetStaticMethodID(g_bridge, "nightMode", "()Z");
+    m_font_scale    = e->GetStaticMethodID(g_bridge, "fontScale", "()F");
+    m_anim_scale    = e->GetStaticMethodID(g_bridge, "animatorScaleNow", "()F");
+    m_pointer_icon  = e->GetStaticMethodID(g_bridge, "setPointerIcon", "(I)V");
+    if (!m_attach || !m_detach || !m_density || !m_set_title || !m_main_returned ||
+        !m_night || !m_font_scale || !m_anim_scale || !m_pointer_icon) {
       jni_failed(e);
       __android_log_print(ANDROID_LOG_ERROR, k_tag, "org.neui.NeuiBridge is missing a method");
       g_bridge = nullptr;
@@ -646,15 +1982,35 @@ namespace
     return true;
   }
 
+  // The UI thread, from nativeStart (once per process, before main()).
+  void android_set_assets(JNIEnv* e, jobject asset_manager)
+  {
+    if (g_asset_ref || !asset_manager) return;
+    g_asset_ref = e->NewGlobalRef(asset_manager);
+    g_assets = AAssetManager_fromJava(e, g_asset_ref);
+    // Fonts, component JSON, sidecars and shader sources by relative name
+    // come from the APK too (resource_provider.h, read_file_bytes).
+    neui_detail::bundled_bytes_reader() = &read_asset;
+  }
+
   // Any thread (the UI thread, through NeuiBridge.nativePost).
   void android_post(int type, int frame, float a, float b, float c, float d)
   {
-    {
-      std::lock_guard<std::mutex> lock(queue_mutex());
-      ensure_pipe_locked();
-      queue().push_back({ type, frame, a, b, c, d });
-    }
-    wake();
+    Record r;
+    r.type = type; r.frame = frame;
+    r.a = a; r.b = b; r.c = c; r.d = d;
+    push_record(r);
+  }
+
+  void android_post_input(int type, int frame, const int32_t i[6], int64_t t,
+                          float a, float b, float c, float d)
+  {
+    Record r;
+    r.type = type; r.frame = frame;
+    r.a = a; r.b = b; r.c = c; r.d = d;
+    for (int k = 0; k < 6; ++k) r.i[k] = i[k];
+    r.t = t;
+    push_record(r);
   }
 
   void android_main_returned(int code)
@@ -668,7 +2024,9 @@ namespace
   // ---- Platform seam ------------------------------------------------------------------
 
   // On the neui thread (the first Session): the looper and the vsync source
-  // belong to the thread that runs the loop.
+  // belong to the thread that runs the loop. The configuration is read here
+  // once, so the first frame already has the right palette, text scale and
+  // reduced motion; later changes come as EV_CONFIG records.
   void platform_init()
   {
     static bool inited = false;
@@ -684,6 +2042,17 @@ namespace
     if (g_looper && g_pipe[0] >= 0)
       ALooper_addFd(g_looper, g_pipe[0], IDENT_WAKE, ALOOPER_EVENT_INPUT, nullptr, nullptr);
     neui_detail::metrics_add_measure_seam(&metrics_measure_android);
+    neui_detail::metrics_add_safe_area_seam(&metrics_safe_area_android);
+    if (JNIEnv* e = env()) {
+      if (g_bridge) {
+        const bool night = e->CallStaticBooleanMethod(g_bridge, m_night) != JNI_FALSE;
+        if (!jni_failed(e)) neui_detail::theme_apply_android_night(night);
+        const float fs = e->CallStaticFloatMethod(g_bridge, m_font_scale);
+        if (!jni_failed(e)) apply_font_scale(fs);
+        const float as = e->CallStaticFloatMethod(g_bridge, m_anim_scale);
+        if (!jni_failed(e)) g_reduced_motion = as == 0.0f;
+      }
+    }
   }
 
   neui_render_backend_t* platform_get_backend()
@@ -724,7 +2093,7 @@ namespace
   // need Stage 4's window management.
   void platform_hide_window(void* /*native_handle*/) {}
 
-  // Stage 3 brings input, so there is nothing to block yet.
+  // Stage 4: a modal DIALOG blocks its owner's input (no DIALOG window yet).
   void platform_set_window_enabled(void* /*native_handle*/, bool /*enabled*/) {}
   void platform_activate_window(void* /*native_handle*/) {}
 
@@ -810,15 +2179,17 @@ namespace
     return !g_quit;
   }
 
+  // The nested loop for a modal DIALOG, popup_menu and message boxes - all
+  // Stage 4. Until then it refuses: with no DIALOG window and no input routed
+  // to the popup overlay, a nested loop could only hang with nothing on
+  // screen to end it, so a KNOB's long-press "Reset to default" menu comes
+  // back at once with nothing picked. (DIALOG creates no window, so modal
+  // show never gets here.)
   bool platform_run_modal_until(bool* keep_running)
   {
-    if (g_in_paint) {   // a paint never runs a nested loop
-      __android_log_print(ANDROID_LOG_WARN, k_tag, "blocking call during paint refused");
-      return !g_quit;
-    }
-    ++g_loop_depth;
-    while (keep_running && *keep_running && !g_quit) loop_turn(16);
-    --g_loop_depth;
+    if (keep_running && *keep_running)
+      __android_log_print(ANDROID_LOG_INFO, k_tag,
+                          "blocking UI (popup menu, modal dialog) is Stage 4: not shown");
     return !g_quit;
   }
 
@@ -838,14 +2209,28 @@ namespace
   void platform_embed_pump_and_tick(void* /*native_handle*/) {}
 
   // ---- Menu bar ----------------------------------------------------------------------
-  // Stage 4: the in-frame band (as Linux and the web), which needs input
-  // first. Until then the menubar is not drawn and reserves no space.
-  bool  platform_menubar_in_frame()                                                     { return false; }
-  int   platform_frame_extra_top_inset(void* /*nh*/, bool /*has_menubar*/)              { return 0; }
-  void* platform_menubar_create(uint32_t /*widget_id*/)                                 { return nullptr; }
+  // The in-frame band, as on Linux and the web: Session paints it and its
+  // cascade and routes their input (host.cpp); this layer only feeds the
+  // pointer and the keys. It sits below the status bar (menubar_band_top),
+  // and the frame's top inset is the status bar plus the band. Menu items
+  // are model-only here, so every structural call is a no-op; create returns
+  // a non-null sentinel so the model populates (as on Linux).
+  bool  platform_menubar_in_frame()                                                     { return true; }
+  int   platform_frame_extra_top_inset(void* nh, bool /*has_menubar*/)
+  {
+    auto* f = static_cast<AndroidFrame*>(nh);
+    return f && f->target ? f->ins_t : 0;
+  }
+  void* platform_menubar_create(uint32_t /*widget_id*/)                                 { return reinterpret_cast<void*>(0x1); }
   void  platform_menubar_destroy(void* /*hmenu*/)                                       {}
-  void  platform_menubar_attach(void* /*frame*/, void* /*hmenu*/)                       {}
-  void  platform_menubar_refresh(void* /*frame*/)                                       {}
+  void  platform_menubar_attach(void* frame, void* /*hmenu*/)
+  {
+    if (frame) platform_invalidate(frame);
+  }
+  void  platform_menubar_refresh(void* frame)
+  {
+    if (frame) platform_invalidate(frame);
+  }
   void* platform_menubar_add_popup(void* /*hmenu*/, const char* /*text*/)               { return nullptr; }
   void  platform_menubar_add_item(void* /*hmenu*/, uint32_t /*cmd*/, const char* /*t*/) {}
   void  platform_menubar_add_separator(void* /*hmenu*/, uint32_t /*cmd*/)               {}
@@ -865,10 +2250,16 @@ namespace
                                        int /*maxw*/, int /*maxh*/) {}
 
   // ---- Images: vendored stb_image ----------------------------------------------------
-  // Files and bytes decode; a relative path is not looked up among the APK's
-  // assets until Stage 3 (AAssetManager).
+  // A relative path is looked up among the APK's assets first (the examples'
+  // images are packed there under the names the other platforms find next to
+  // the executable), then on the file system. The @2x / @3x variants need
+  // nothing here: AssetStore asks for each candidate name in turn.
   uint8_t* platform_load_image(const char* path, uint32_t* width_out, uint32_t* height_out)
   {
+    std::string bytes;
+    if (read_asset(path, bytes))
+      return neui_detail::load_image_bgra8_stb_memory(reinterpret_cast<const uint8_t*>(bytes.data()),
+                                                      bytes.size(), width_out, height_out);
     return neui_detail::load_image_bgra8_stb(path, width_out, height_out);
   }
   uint8_t* platform_load_image_bytes(const uint8_t* data, size_t len,
@@ -903,17 +2294,28 @@ namespace
   bool  platform_dnd_update_drag_preview(void* /*preview_native*/, int /*hot_x*/,
                                          int /*hot_y*/)                       { return false; }
 
-  // Cursors: Stage 3 (PointerIcon, for a mouse).
-  void platform_set_cursor(int /*kind*/) {}
+  // Cursors: the mouse pointer's PointerIcon over the frame's view. Only a
+  // change crosses to the UI thread.
+  void platform_set_cursor(int kind)
+  {
+    static int current = -1;
+    const int type = neui_detail::android_pointer_icon(kind);
+    if (type == current) return;
+    current = type;
+    JNIEnv* e = env();
+    if (!e || !g_bridge) return;
+    e->CallStaticVoidMethod(g_bridge, m_pointer_icon, static_cast<jint>(type));
+    jni_failed(e);
+  }
 
   // Relative pointer: deferred (plans "Deferred").
   bool platform_supports_relative_pointer()                 { return false; }
   bool platform_begin_relative_pointer(void*, int*, int*)   { return false; }
   void platform_end_relative_pointer(void*, int, int)       {}
 
-  // NEUI_ATTR_UI_SCALE is deferred; without input there is nothing to divide.
+  // NEUI_ATTR_UI_SCALE is deferred (plans "Deferred").
   bool platform_supports_ui_scale() { return false; }
-  // popup_tree_menu needs input: Stage 4.
+  // popup_tree_menu: Stage 4 (it blocks in the nested loop).
   bool platform_supports_tree_popup() { return false; }
 
   // Popup surfaces wait for the portable in-frame backing (plans decision 5).
@@ -990,8 +2392,9 @@ namespace
     if (f->clock_anim) arm_heartbeat();
   }
 
-  // Stage 3 reads the animator duration scale (the system's reduce-motion).
-  bool platform_reduced_motion() { return false; }
+  // The system's reduce-motion: an animator duration scale of 0 (Developer
+  // options, or Accessibility > Remove animations).
+  bool platform_reduced_motion() { return g_reduced_motion; }
 
   uint64_t platform_now_ms() { return now_ms(); }
 

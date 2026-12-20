@@ -37,11 +37,30 @@ public final class NeuiBridge {
   static final int EV_RESUME = 4;
   static final int EV_DESTROY = 5;       // the app's Activity finished for good
   static final int EV_FOCUS = 6;         // a = 1 gained, 0 lost
-  static final int EV_DENSITY = 7;       // a = density (configuration change)
+  static final int EV_CONFIG = 7;        // a = night (1/0), b = font scale, c = animator scale, d = density
+  static final int EV_INSETS = 8;        // a, b, c, d = left, top, right, bottom px (bars + cutout)
+  static final int EV_BACK = 9;          // the system Back (key, gesture or button)
+  static final int EV_STOP = 10;         // the Activity is no longer visible (onStop)
+  static final int EV_START = 11;        // visible again (onStart)
+  // Input, through nativePostInput (frame = the target's frame id; x, y in px
+  // of the surface; t = the event's own time, SystemClock.uptimeMillis base).
+  static final int EV_TOUCH = 20;        // i0 action, i1 pointer id, i2 tool, i3 buttons, i4 meta, i5 new stream
+  static final int EV_MOUSE = 21;        // i0 action, i1 action button, i3 buttons, i4 meta
+  static final int EV_HOVER = 22;        // i0 action, i3 buttons, i4 meta
+  static final int EV_SCROLL = 23;       // c = AXIS_VSCROLL, d = AXIS_HSCROLL, i3 buttons, i4 meta
+  static final int EV_KEY = 24;          // i0 action, i1 key code, i2 repeat, i3 unicode, i4 meta
 
   // Registered by android_main.cpp's JNI_OnLoad.
-  static native void nativeStart(String[] args);
+  static native void nativeStart(String[] args, android.content.res.AssetManager assets);
   static native void nativePost(int type, int frame, float a, float b, float c, float d);
+  static native void nativePostInput(int type, int frame, int i0, int i1, int i2, int i3, int i4,
+                                     int i5, long t, float a, float b, float c, float d);
+  /**
+   * Whether neui takes this key event (hosts/shared/android/input_android.h,
+   * android_key_wanted). A pure function of its arguments: safe on the UI
+   * thread, touches no neui state.
+   */
+  static native boolean nativeKeyWanted(int metaState, int keyCode, int unicode);
 
   static final Handler ui = new Handler(Looper.getMainLooper());
   /** The newest Activity instance that is not destroyed; null between instances. */
@@ -62,6 +81,30 @@ public final class NeuiBridge {
 
   static void post(int type, int frame, float a, float b, float c, float d) {
     if (started) nativePost(type, frame, a, b, c, d);
+  }
+
+  static void postInput(int type, int frame, int i0, int i1, int i2, int i3, int i4, int i5,
+                        long t, float a, float b, float c, float d) {
+    if (started) nativePostInput(type, frame, i0, i1, i2, i3, i4, i5, t, a, b, c, d);
+  }
+
+  /** The configuration as an EV_CONFIG record (night, font scale, animator scale, density). */
+  static void postConfig(Context c) {
+    if (c == null) return;
+    android.content.res.Configuration cfg = c.getResources().getConfiguration();
+    boolean night = (cfg.uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                    == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+    post(EV_CONFIG, 0, night ? 1 : 0, cfg.fontScale > 0f ? cfg.fontScale : 1f,
+         animatorScale(c), density());
+  }
+
+  static float animatorScale(Context c) {
+    try {
+      return android.provider.Settings.Global.getFloat(c.getContentResolver(),
+          android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f);
+    } catch (RuntimeException e) {
+      return 1f;
+    }
   }
 
   // ---- Called on the neui thread -------------------------------------------
@@ -90,6 +133,37 @@ public final class NeuiBridge {
     if (c == null) return 1f;
     DisplayMetrics dm = c.getResources().getDisplayMetrics();
     return dm.density > 0f ? dm.density : 1f;
+  }
+
+  // The configuration as the neui thread first sees it (platform_init), so
+  // the first frame already paints with the right palette and text scale.
+  // Later changes arrive as EV_CONFIG records.
+  static boolean nightMode() {
+    Context c = activity != null ? activity : appContext;
+    if (c == null) return false;
+    return (c.getResources().getConfiguration().uiMode
+            & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+           == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+  }
+
+  static float fontScale() {
+    Context c = activity != null ? activity : appContext;
+    if (c == null) return 1f;
+    float s = c.getResources().getConfiguration().fontScale;
+    return s > 0f ? s : 1f;
+  }
+
+  static float animatorScaleNow() {
+    Context c = appContext;
+    return c != null ? animatorScale(c) : 1f;
+  }
+
+  /** android.view.PointerIcon.TYPE_* for a mouse over the frame's view. */
+  static void setPointerIcon(int type) {
+    ui.post(() -> {
+      NeuiActivity a = activity;
+      if (a != null) a.setPointerIconType(type);
+    });
   }
 
   static void setTitle(String title) {

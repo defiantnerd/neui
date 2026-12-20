@@ -42,6 +42,10 @@
 #include "hwui_backend.h"
 #include "../shared/backend_util.h"
 #include "../shared/sfnt_name.h"
+// read_file_bytes: the one choke point that also reads the APK's bundled
+// files (the platform layer installs the reader), so a font named by a
+// relative path loads from the app's assets like an image does.
+#include "../../hosts/shared/resource_provider.h"
 
 #include <android/bitmap.h>
 #include <android/log.h>
@@ -1168,16 +1172,12 @@ namespace
     if (out_family && cap) out_family[0] = '\0';
     if (out_token) *out_token = 0;
     if (!path || !*path) return false;
-    FILE* f = std::fopen(path, "rb");
-    if (!f) return false;
-    std::vector<uint8_t> bytes;
-    uint8_t buf[16384];
-    size_t got;
-    while ((got = std::fread(buf, 1, sizeof buf, f)) > 0) bytes.insert(bytes.end(), buf, buf + got);
-    std::fclose(f);
-    if (bytes.empty()) return false;
-    return hw_register_font(bytes.data(), static_cast<uint32_t>(bytes.size()), out_family, cap,
-                            out_token);
+    // The APK's assets for a relative name (bundled_bytes_reader), then the
+    // file system.
+    std::string bytes;
+    if (!neui_detail::read_file_bytes(path, bytes)) return false;
+    return hw_register_font(reinterpret_cast<const uint8_t*>(bytes.data()),
+                            static_cast<uint32_t>(bytes.size()), out_family, cap, out_token);
   }
 
   void hw_unregister_font(uint64_t token)

@@ -53,6 +53,7 @@ add_executable(neui_tests
   test_paint_pacer.cpp
   test_keys_web.cpp
   test_keys_android.cpp
+  test_input_android.cpp
   test_touch_gesture.cpp
   # mujson lives in the core lib, but the suite links no library, so its TU is
   # compiled directly into the test executable (same pattern as the *.cpp above).
@@ -520,6 +521,24 @@ if(EMSCRIPTEN)
   target_link_libraries(neui_canvas2d_smoke PRIVATE neui-backend-canvas2d)
 endif()
 
+# The Android input harness packs a generated test font
+# (tests/android/make_test_font.py -> tests/android/assets/fonts/NeuiTestFont.ttf).
+# Host-side, on every platform with Python 3: the script must still produce the
+# checked-in bytes. Without an interpreter the test is not registered.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_FOUND)
+  add_test(NAME neui_test_font_generator
+           COMMAND "${CMAKE_COMMAND}"
+                   "-DPYTHON=${Python3_EXECUTABLE}"
+                   "-DSCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/android/make_test_font.py"
+                   "-DREF=${CMAKE_CURRENT_SOURCE_DIR}/android/assets/fonts/NeuiTestFont.ttf"
+                   "-DOUT=${CMAKE_CURRENT_BINARY_DIR}/neui_test_font_generated.ttf"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/android/check_test_font.cmake")
+  set_tests_properties(neui_test_font_generator PROPERTIES TIMEOUT 60)
+else()
+  message(STATUS "neui: no Python 3 interpreter, neui_test_font_generator not registered")
+endif()
+
 # Android-only: the HWUI backend's smoke test (the twin of neui_cairo_smoke
 # below) and the platform harness. Both need the Android framework, so each is
 # an APK run as an Instrumentation by tests/android/instrument_run.sh, which
@@ -553,6 +572,46 @@ if(ANDROID)
              COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/quit_relaunch.sh"
                      "${CMAKE_BINARY_DIR}/apk/neui_quit_client/neui_quit_client.apk")
     set_tests_properties(neui_quit_relaunch PROPERTIES RUN_SERIAL ON TIMEOUT 180)
+  endif()
+
+  # The input harness (Stage 3): a test-only client with one widget of each
+  # kind the harness drives (tests/android/input_client.cpp), logging what neui
+  # delivers, and an Instrumentation that injects real input and changes the
+  # system around it (InputHarness.java); run once under run() and once with
+  # the client's own pump_once loop. Back's accepted close ends the process,
+  # which only a script can watch (back_quit.sh).
+  add_library(neui_input_client SHARED android/input_client.cpp)
+  target_link_libraries(neui_input_client PRIVATE neui neui-xplhost log)
+  target_link_options(neui_input_client PRIVATE "-Wl,-u,JNI_OnLoad")
+  neui_android_apk(neui_input_client LIBRARY neui_input_client PACKAGE org.neui.tests.input_client
+    ASSETS "examples/myimage.png|myimage.png" "examples/myimage@2x.png|myimage@2x.png"
+           "tests/android/assets/fonts/NeuiTestFont.ttf|fonts/NeuiTestFont.ttf")
+  neui_android_apk(neui_input_harness NO_GLUE
+    PACKAGE org.neui.tests.input_harness
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/InputHarnessManifest.xml.in"
+    JAVA_SOURCES android/java/org/neui/test/InputHarness.java)
+  if(CMAKE_HOST_UNIX)
+    foreach(mode run pump)
+      add_test(NAME neui_android_input_${mode}
+               COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
+                       org.neui.tests.input_harness/org.neui.test.InputHarness
+                       "${CMAKE_BINARY_DIR}/apk/neui_input_client/neui_input_client.apk"
+                       "${CMAKE_BINARY_DIR}/apk/neui_input_harness/neui_input_harness.apk"
+                       -- -e mode ${mode})
+      # It turns the screen, switches night mode and font scale: never
+      # alongside another test that looks at the screen.
+      set_tests_properties(neui_android_input_${mode} PROPERTIES RUN_SERIAL ON TIMEOUT 300)
+    endforeach()
+    add_test(NAME neui_android_back
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/back_quit.sh"
+                     "${CMAKE_BINARY_DIR}/apk/neui_input_client/neui_input_client.apk")
+    set_tests_properties(neui_android_back PROPERTIES RUN_SERIAL ON TIMEOUT 120)
+    # The client closes its own window from a CLICK and from a menu item, by
+    # touch and by mouse: the frame goes away inside the dispatch.
+    add_test(NAME neui_android_close_from_handler
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/close_from_handler.sh"
+                     "${CMAKE_BINARY_DIR}/apk/neui_input_client/neui_input_client.apk")
+    set_tests_properties(neui_android_close_from_handler PROPERTIES RUN_SERIAL ON TIMEOUT 180)
   endif()
 
   # The platform harness drives neui_path_example on the device's screen

@@ -5799,6 +5799,13 @@ namespace xpl_host
     return inset;
   }
 
+  int Session::menubar_band_top(uint32_t frame_index)
+  {
+    if (!platform_menubar_in_frame() || !_widgets.exists(frame_index)) return 0;
+    const int top = platform_frame_extra_top_inset(_widgets[frame_index].native_handle, true);
+    return top > 0 ? top : 0;
+  }
+
   // The usable content area of a widget, in the widget's own coordinate space
   // (logical px). For a frame this excludes any in-frame menubar band: the
   // returned origin (0, top_inset) is where child (0,0) lands in window space,
@@ -5928,6 +5935,22 @@ namespace xpl_host
 
     int fw = _widgets.exists(frame_index) ? _widgets[frame_index].width  : 0;
     int fh = _widgets.exists(frame_index) ? _widgets[frame_index].height : 0;
+
+    // The band and its cascade below the platform's extra top inset (0 on
+    // Linux / the web): everything here is laid out from the band's top, and
+    // the input handlers subtract the same offset.
+    const int band_top = menubar_band_top(frame_index);
+    const bool shifted = band_top > 0 && _backend->push_transform && _backend->translate &&
+                         _backend->pop_transform;
+    if (shifted) {
+      _backend->push_transform(ctx);
+      _backend->translate(ctx, 0.0f, (float)band_top);
+      fh -= band_top;
+    }
+    struct PopOnExit {
+      neui_render_backend_t* be; neui_render_ctx_t c; bool on;
+      ~PopOnExit() { if (on) be->pop_transform(c); }
+    } pop_on_exit{ _backend, ctx, shifted };
 
     std::vector<MenuBandItem> band;
     mb_build_band(this, ctx, mb, band);
@@ -7022,6 +7045,10 @@ namespace xpl_host
     uint32_t this_mb_index = frame_menubar_index(_widgets, frame_index);
     neui_render_ctx_t ctx = _widgets[frame_index].render_ctx;
     int fw = _widgets[frame_index].width, fh = _widgets[frame_index].height;
+    // Band-relative, as paint_menubar lays it out (menubar_band_top).
+    const int band_top = menubar_band_top(frame_index);
+    ly -= (float)band_top;
+    fh -= band_top;
     bool mine = _menu_open && _menu_bar == this_mb_index;
 
     std::vector<MenuBandItem> band;
@@ -7095,6 +7122,10 @@ namespace xpl_host
     const MenubarWidget& mb = *mbp;
     neui_render_ctx_t ctx = _widgets[frame_index].render_ctx;
     int fw = _widgets[frame_index].width, fh = _widgets[frame_index].height;
+    // Band-relative, as paint_menubar lays it out (menubar_band_top).
+    const int band_top = menubar_band_top(frame_index);
+    ly -= (float)band_top;
+    fh -= band_top;
 
     std::vector<MenuBandItem> band;
     mb_build_band(this, ctx, mb, band);
@@ -7153,6 +7184,7 @@ namespace xpl_host
       }
       return false;
     }
+    ly -= (float)menubar_band_top(frame_index);   // band-relative (paint_menubar)
     // Below the band: clear any highlight and let normal widget hover proceed.
     if (ly < 0.0f || ly >= (float)MENUBAR_BAND_H) {
       if (_menu_band_hover != 0) {
@@ -9951,6 +9983,9 @@ namespace xpl_host
 
     const auto& fw = _widgets[frame_index];
     neui_render_ctx_t ctx = fw.render_ctx;
+    // A menu bar's band and cascade sit below the platform's extra top inset
+    // (menubar_band_top); a popup is placed in frame coordinates already.
+    const int band_top = is_popup ? 0 : menubar_band_top(frame_index);
     // Text measurement needs a context. Reporting nothing beats reporting rects
     // measured as zero-width, which would collapse every item onto one point.
     if (!ctx) return;
@@ -9973,7 +10008,7 @@ namespace xpl_host
         MenuElementRect e;
         e.item_id     = b.item_id;
         e.parent_item = 0;
-        e.x = b.x; e.y = 0; e.w = b.w; e.h = band_h;
+        e.x = b.x; e.y = band_top; e.w = b.w; e.h = band_h;
         e.has_submenu = menu_item_has_children(mb, b.item_id);
         // Same rule mb_build_columns applies to a dropdown row: a submenu
         // holder reports its own flag (a validate() verdict is about a command,
@@ -10000,7 +10035,7 @@ namespace xpl_host
       mb_build_columns(this, ctx, mb, tp_px(fw.width, sc), tp_px(fw.height, sc), kNoBand,
                        path, cols, tp_px(_tree_popup_x, sc), tp_px(_tree_popup_y, sc));
     } else {
-      mb_build_columns(this, ctx, mb, fw.width, fw.height, band, path, cols);
+      mb_build_columns(this, ctx, mb, fw.width, fw.height - band_top, band, path, cols);
     }
     auto logical = [sc](int px) { return static_cast<int>(static_cast<float>(px) / sc + 0.5f); };
 
@@ -10010,7 +10045,7 @@ namespace xpl_host
         MenuElementRect e;
         e.item_id     = r.item_id;
         e.parent_item = col.parent_item;
-        e.x = logical(col.x + r.x); e.y = logical(col.y + r.y);
+        e.x = logical(col.x + r.x); e.y = logical(col.y + r.y) + band_top;
         e.w = logical(r.w);         e.h = logical(r.h);
         e.enabled     = r.enabled;
         e.checked     = r.checked;

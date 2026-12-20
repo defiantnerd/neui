@@ -28,8 +28,9 @@ import java.util.Locale;
  * never neui - whether the example is on screen as it should be:
  *
  *  - PixelCopy of the example's SurfaceView holds the expected pixels
- *    (arguments: `-e expect "x,y,AARRGGBB/..."`, in dp from the surface's
- *    top-left, so one list serves every density and orientation), and the
+ *    (arguments: `-e expect "x,y,AARRGGBB/..."`, in dp from the frame's
+ *    content origin - the surface is edge to edge, the content starts below
+ *    the status bar - so one list serves every density and orientation), and the
  *    screen (UiAutomation.takeScreenshot) shows the same pixels there;
  *  - the surface is drawn by the GPU (see checkGpu for which evidence is
  *    used where), and no "drawing in software" was logged;
@@ -131,8 +132,11 @@ public final class AndroidSmoke extends Instrumentation {
     Bitmap first = waitForPixels(activity, expect, "launch, portrait");
     check(first != null, "launch: the expected pixels are on the surface (PixelCopy)");
     if (first == null) return;
-    say(String.format(Locale.ROOT, "surface %dx%d px, density %.3f", first.getWidth(),
-                      first.getHeight(), density(activity)));
+    // The content's origin below the surface's top (status bar, cutout): a
+    // later frame is only comparable at the same inset.
+    final float firstTop = topInsetDp(activity);
+    say(String.format(Locale.ROOT, "surface %dx%d px, density %.3f, top inset %.0f dp", first.getWidth(),
+                      first.getHeight(), density(activity), firstTop));
     checkScreen(activity, first, "launch");
     checkGpu(pkg, activity);
 
@@ -145,7 +149,7 @@ public final class AndroidSmoke extends Instrumentation {
     waitForIdleSync();
     Bitmap again = waitForPixels(activity, expect, "after home + return");
     check(again != null, "home + return: the expected pixels are back");
-    if (again != null) check(sameImage(first, again), "home + return: the frame equals the first one");
+    if (again != null) check(sameFrame(first, firstTop, again, activity), "home + return: the frame equals the first one");
 
     // 3. Landscape and back (configChanges: the same Activity, a new size).
     ua.setRotation(UiAutomation.ROTATION_FREEZE_90);
@@ -162,7 +166,7 @@ public final class AndroidSmoke extends Instrumentation {
           "rotation back: the surface is portrait again");
     Bitmap portrait = waitForPixels(activity, expect, "portrait again");
     check(portrait != null, "portrait again: the expected pixels are on the surface");
-    if (portrait != null) check(sameImage(first, portrait), "portrait again: the frame equals the first one");
+    if (portrait != null) check(sameFrame(first, firstTop, portrait, activity), "portrait again: the frame equals the first one");
     checkGpu(pkg, activity);
     String sw = shell("logcat -d -s neui:I");
     check(!sw.contains("drawing in software"), "no software fallback was logged");
@@ -182,7 +186,7 @@ public final class AndroidSmoke extends Instrumentation {
     waitForIdleSync();
     Bitmap rec = waitForPixels(fresh, expect, "after recreate");
     check(rec != null, "recreate: the expected pixels are on the new instance's surface");
-    if (rec != null) check(sameImage(first, rec), "recreate: the frame equals the first one");
+    if (rec != null) check(sameFrame(first, firstTop, rec, fresh), "recreate: the frame equals the first one");
     check(waitFor(old::isDestroyed, 5000), "recreate: the old instance is destroyed");
 
     // 5. Back, and a relaunch before the old instance is destroyed: the new
@@ -202,7 +206,7 @@ public final class AndroidSmoke extends Instrumentation {
     check(waitFor(leaving::isDestroyed, 5000), "back + relaunch: the finished instance is destroyed");
     Bitmap rel = waitForPixels(relaunched, expect, "after back + relaunch");
     check(rel != null, "back + relaunch: the expected pixels are on the new instance's surface");
-    if (rel != null) check(sameImage(first, rel), "back + relaunch: the frame equals the first one");
+    if (rel != null) check(sameFrame(first, firstTop, rel, relaunched), "back + relaunch: the frame equals the first one");
     check(android.os.Process.myPid() == pid && !shell("logcat -d -s neui:I").contains("main() returned"),
           "back + relaunch: the session went on (main() did not return)");
     checkGpu(pkg, relaunched);
@@ -296,11 +300,14 @@ public final class AndroidSmoke extends Instrumentation {
     }
     int[] loc = new int[2];
     sv.getLocationOnScreen(loc);
+    // The surface is edge to edge: the system bars (and a cutout) are drawn
+    // over its edges on the screen, so those parts are not compared.
+    int[] bars = barsPx(a);
     int[] best = { 0, 0 };
     for (Bitmap shot : candidates) {
       int samples = 0, same = 0;
-      for (int y = 0; y < surface.getHeight(); y += 37) {
-        for (int x = 0; x < surface.getWidth(); x += 37) {
+      for (int y = bars[1]; y < surface.getHeight() - bars[3]; y += 37) {
+        for (int x = bars[0]; x < surface.getWidth() - bars[2]; x += 37) {
           int sx = loc[0] + x, sy = loc[1] + y;
           if (sx >= shot.getWidth() || sy >= shot.getHeight()) continue;
           ++samples;
@@ -340,9 +347,10 @@ public final class AndroidSmoke extends Instrumentation {
       Bitmap b = copy(a);
       if (b != null) {
         float d = density(a);
+        float top = topInsetDp(a);
         StringBuilder bad = new StringBuilder();
         for (Expect e : expect) {
-          int x = Math.round(e.x * d), y = Math.round(e.y * d);
+          int x = Math.round(e.x * d), y = Math.round((e.y + top) * d);
           int got = (x < b.getWidth() && y < b.getHeight()) ? b.getPixel(x, y) : 0;
           if (!close(got, e.argb, 3))
             bad.append(String.format(Locale.ROOT, " (%.0f,%.0f) %08x != %08x;", e.x, e.y, got, e.argb));
@@ -403,6 +411,44 @@ public final class AndroidSmoke extends Instrumentation {
     return sv == null ? new int[] { 0, 0 } : new int[] { sv.getWidth(), sv.getHeight() };
   }
 
+  // The system bars + cutout over the window's edges, px: left, top, right, bottom.
+  private static int[] barsPx(Activity a) {
+    android.view.WindowInsets in = a.getWindow().getDecorView().getRootWindowInsets();
+    if (in == null) return new int[] { 0, 0, 0, 0 };
+    if (android.os.Build.VERSION.SDK_INT >= 30) {
+      android.graphics.Insets i = in.getInsets(android.view.WindowInsets.Type.systemBars()
+                                               | android.view.WindowInsets.Type.displayCutout());
+      return new int[] { i.left, i.top, i.right, i.bottom };
+    }
+    int[] r = { in.getSystemWindowInsetLeft(), in.getSystemWindowInsetTop(),
+                in.getSystemWindowInsetRight(), in.getSystemWindowInsetBottom() };
+    android.view.DisplayCutout c = in.getDisplayCutout();
+    if (c != null) {
+      r[0] = Math.max(r[0], c.getSafeInsetLeft());  r[1] = Math.max(r[1], c.getSafeInsetTop());
+      r[2] = Math.max(r[2], c.getSafeInsetRight()); r[3] = Math.max(r[3], c.getSafeInsetBottom());
+    }
+    return r;
+  }
+
+  // The frame is drawn edge to edge, its content below the status bar (and a
+  // top cutout): the expected pixels are in dp from the content's origin, this
+  // is how far below the surface's top that lies - the inset rounded up to
+  // whole dp, as the platform layer does (android_px_to_dp_cover).
+  private static float topInsetDp(Activity a) {
+    android.view.WindowInsets in = a.getWindow().getDecorView().getRootWindowInsets();
+    if (in == null) return 0f;
+    int px;
+    if (android.os.Build.VERSION.SDK_INT >= 30) {
+      px = in.getInsets(android.view.WindowInsets.Type.systemBars()
+                        | android.view.WindowInsets.Type.displayCutout()).top;
+    } else {
+      px = in.getSystemWindowInsetTop();
+      android.view.DisplayCutout c = in.getDisplayCutout();
+      if (c != null) px = Math.max(px, c.getSafeInsetTop());
+    }
+    return px <= 0 ? 0f : (float) Math.ceil(px / density(a) - 1e-3);
+  }
+
   private static float density(Activity a) {
     return a.getResources().getDisplayMetrics().density;
   }
@@ -413,6 +459,19 @@ public final class AndroidSmoke extends Instrumentation {
       if (d > tol || d < -tol) return false;
     }
     return true;
+  }
+
+  // The frame equals the first one - unless the content's top inset changed
+  // (a display cutout or status bar that came or went, e.g. left behind by
+  // another test), which shifts every pixel and is reported as what it is.
+  private boolean sameFrame(Bitmap first, float firstTop, Bitmap now, Activity a) {
+    float top = topInsetDp(a);
+    if (top != firstTop) {
+      say(String.format(Locale.ROOT, "  the top inset changed: %.0f dp -> %.0f dp (not a pixel mismatch: "
+                        + "the system's insets changed under the test)", firstTop, top));
+      return false;
+    }
+    return sameImage(first, now);
   }
 
   // Same size, and equal but for a few antialiased edge pixels.

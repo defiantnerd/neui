@@ -6,14 +6,18 @@
      surface size (RESIZE) or a configuration record instead of a restart.
      Flags an older platform does not know are ignored there. A recreation
      that still happens (a change a newer platform adds, a stopped Activity
-     reclaimed) is survived anyway - see NeuiActivity. -->
+     reclaimed) is survived anyway - see NeuiActivity.
+     enableOnBackInvokedCallback: Back reaches NeuiActivity's
+     OnBackInvokedCallback on API 33 and later (the default from target SDK 36
+     on Android 16, opt-in on 13-15); onBackPressed below 33. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
           package="@NEUI_APK_PACKAGE@">
   <uses-sdk android:minSdkVersion="@NEUI_APK_MIN_SDK@" android:targetSdkVersion="@NEUI_APK_TARGET_SDK@"/>
   <application android:label="@NEUI_APK_LABEL@"
                android:hasCode="true"
                android:extractNativeLibs="true"
-               android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+               android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+               android:enableOnBackInvokedCallback="true">
     <activity android:name="org.neui.NeuiActivity"
               android:exported="true"
               android:launchMode="singleTask"

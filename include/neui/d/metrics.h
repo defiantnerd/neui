@@ -20,7 +20,9 @@ extern "C" {
 // a client can use them directly in widgets->create / set_pos / set_size.
 //
 // Scope: iOS-first. On iOS the values are real (driven by the live Dynamic
-// Type scale + UISwitch size + the view's safeAreaInsets). On the desktop
+// Type scale + UISwitch size + the view's safeAreaInsets); on Android the UI
+// scale is the system font scale, the safe area the system bars + display
+// cutout, and measure_text goes through Android's own text shaping. On the desktop
 // hosts the values are sensible defaults (scale 1.0 => the framework's own
 // default control/row/font sizes); measure_text is iOS-accurate and a
 // best-effort estimate on desktop (see the per-method notes). A host that
@@ -64,7 +66,8 @@ typedef struct neui_metrics_api
   uint32_t neui_version;
 
   // The painted / text UI scale: 1.0 on the desktop hosts, the live Dynamic
-  // Type scale on iOS (preferred body point-size / 12). Every size + font
+  // Type scale on iOS (preferred body point-size / 12), the system font scale
+  // on Android (Configuration.fontScale). Every size + font
   // metric above is derived from this, so a client that only wants to scale
   // its own custom layout can read this single number. Process-global (see the
   // note above); `session` is not consulted.
@@ -93,7 +96,9 @@ typedef struct neui_metrics_api
   // the screen edge while keeping its controls inside the safe area. `frame`
   // must be an APPWINDOW / PLUGWINDOW / DIALOG. iOS-real (the frame view's
   // safeAreaInsets, with the hamburger menu band folded into `top` to stay
-  // consistent with get_client_rect); the desktop hosts report 0 on every
+  // consistent with get_client_rect); Android-real too (the status bar,
+  // navigation bar and display cutout the frame is drawn under, with an
+  // in-frame menubar band folded into `top`); the desktop hosts report 0 on every
   // edge (sensible default - desktop chrome lives outside the client area).
   // Any out pointer may be NULL to skip that edge.
   void (NEUI_ABI *safe_area_insets)(neui_session_t session, neui_widget_t frame,

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "../../backends/hwui/hwui_backend.h"
+#include "../shared/android/input_android.h"
 
 // The client's main, called on the neui thread.
 int main(int argc, char** argv);
@@ -24,7 +25,10 @@ namespace xpl_host
 {
   // platform_android.cpp
   bool android_jni_init(JNIEnv* env);
+  void android_set_assets(JNIEnv* env, jobject asset_manager);
   void android_post(int type, int frame, float a, float b, float c, float d);
+  void android_post_input(int type, int frame, const int32_t i[6], int64_t t,
+                          float a, float b, float c, float d);
   void android_main_returned(int code);
 }
 
@@ -50,9 +54,10 @@ namespace
     return nullptr;
   }
 
-  void JNICALL native_start(JNIEnv* env, jclass, jobjectArray args)
+  void JNICALL native_start(JNIEnv* env, jclass, jobjectArray args, jobject assets)
   {
     if (g_args) return;   // once per process
+    xpl_host::android_set_assets(env, assets);
     g_args = new std::vector<std::string>();
     const jsize n = args ? env->GetArrayLength(args) : 0;
     for (jsize i = 0; i < n; ++i) {
@@ -80,6 +85,21 @@ namespace
   {
     xpl_host::android_post(type, frame, a, b, c, d);
   }
+
+  void JNICALL native_post_input(JNIEnv*, jclass, jint type, jint frame, jint i0, jint i1,
+                                 jint i2, jint i3, jint i4, jint i5, jlong t, jfloat a,
+                                 jfloat b, jfloat c, jfloat d)
+  {
+    const int32_t i[6] = { i0, i1, i2, i3, i4, i5 };
+    xpl_host::android_post_input(type, frame, i, t, a, b, c, d);
+  }
+
+  // UI thread, inside Activity.dispatchKeyEvent: a pure function, no neui state.
+  jboolean JNICALL native_key_wanted(JNIEnv*, jclass, jint meta, jint keycode, jint unicode)
+  {
+    return neui_detail::android_key_wanted(static_cast<uint32_t>(meta), keycode,
+                                           static_cast<uint32_t>(unicode)) ? JNI_TRUE : JNI_FALSE;
+  }
 }
 
 // Runs on the UI thread, inside System.loadLibrary: the one place where the
@@ -93,10 +113,14 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*)
   jclass bridge = env->FindClass("org/neui/NeuiBridge");
   if (!bridge) return JNI_ERR;
   static const JNINativeMethod methods[] = {
-    { "nativeStart", "([Ljava/lang/String;)V", reinterpret_cast<void*>(native_start) },
-    { "nativePost",  "(IIFFFF)V",              reinterpret_cast<void*>(native_post) },
+    { "nativeStart",     "([Ljava/lang/String;Landroid/content/res/AssetManager;)V",
+                         reinterpret_cast<void*>(native_start) },
+    { "nativePost",      "(IIFFFF)V",           reinterpret_cast<void*>(native_post) },
+    { "nativePostInput", "(IIIIIIIIJFFFF)V",    reinterpret_cast<void*>(native_post_input) },
+    { "nativeKeyWanted", "(III)Z",              reinterpret_cast<void*>(native_key_wanted) },
   };
-  if (env->RegisterNatives(bridge, methods, 2) != JNI_OK) return JNI_ERR;
+  if (env->RegisterNatives(bridge, methods, sizeof methods / sizeof methods[0]) != JNI_OK)
+    return JNI_ERR;
   env->DeleteLocalRef(bridge);
   if (!neui_hwui_backend::jni_init(env) || !xpl_host::android_jni_init(env)) return JNI_ERR;
   return JNI_VERSION_1_6;

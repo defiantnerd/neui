@@ -5,15 +5,23 @@ import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.database.ContentObserver;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
+import android.view.DisplayCutout;
+import android.view.KeyEvent;
+import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.widget.FrameLayout;
 
 import java.util.ArrayList;
@@ -45,6 +53,17 @@ import java.util.ArrayList;
  *    NEUI_ANDROID_RENDER=software draws through Surface.lockCanvas instead of
  *    the GPU, for A/B checks.
  *  - `--esa neui.args a,b,c`: argv[1..] of main().
+ *
+ * Window: edge to edge. The surface covers the whole window, under the status
+ * bar, the navigation bar and the display cutout; their sizes go to the neui
+ * thread (EV_INSETS), where the top one becomes the frame's extra top inset
+ * and all four are reported through NEUI_API_METRICS::safe_area_insets, as
+ * on iOS.
+ *
+ * Input: pointer events go raw through {@link NeuiSurfaceView}; hardware keys
+ * are taken here, before any view (dispatchKeyEvent), when neui has a use for
+ * them; Back is taken through the platform's back callback and posted as
+ * EV_BACK - the neui thread decides what it closes.
  */
 public class NeuiActivity extends Activity {
   static final String TAG = "neui";
@@ -61,30 +80,22 @@ public class NeuiActivity extends Activity {
     relaunched = NeuiBridge.ending || NeuiBridge.mainReturned;
     NeuiBridge.appContext = getApplicationContext();
 
-    // Stage 2: the surface sits inside the system bars and the display
-    // cutout, so no content is drawn under them. Stage 3 takes the full
-    // window and hands the insets to the host's safe-area seam instead.
     FrameLayout root = new FrameLayout(this);
     root.setBackgroundColor(Color.BLACK);
     root.setOnApplyWindowInsetsListener((v, insets) -> {
-      int l, t, r, b;
-      if (Build.VERSION.SDK_INT >= 30) {
-        Insets in = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-        l = in.left; t = in.top; r = in.right; b = in.bottom;
-      } else {
-        l = insets.getSystemWindowInsetLeft(); t = insets.getSystemWindowInsetTop();
-        r = insets.getSystemWindowInsetRight(); b = insets.getSystemWindowInsetBottom();
-      }
-      v.setPadding(l, t, r, b);
+      postInsets(insets);
       return insets;
     });
     view = new NeuiSurfaceView(this, NeuiBridge.target());
     root.addView(view, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                                                     ViewGroup.LayoutParams.MATCH_PARENT));
     setContentView(root);
+    edgeToEdge();   // after setContentView: the insets controller needs the decor view
     // Published only now: the neui thread may bind a frame to it at once.
     instances.add(this);
     NeuiBridge.activity = this;
+    registerBack();
+    watchAnimatorScale();
 
     if (NeuiBridge.mainReturned) {
       // main() is already over (the app quit, or is quitting, by itself):
@@ -114,7 +125,159 @@ public class NeuiActivity extends Activity {
     String[] extra = intent != null ? intent.getStringArrayExtra("neui.args") : null;
     if (extra != null) for (String s : extra) args.add(s);
     NeuiBridge.started = true;
-    NeuiBridge.nativeStart(args.toArray(new String[0]));
+    NeuiBridge.nativeStart(args.toArray(new String[0]), getApplicationContext().getAssets());
+  }
+
+  // ---- Window: edge to edge ------------------------------------------------------
+
+  private void edgeToEdge() {
+    Window w = getWindow();
+    if (Build.VERSION.SDK_INT >= 30) {
+      w.setDecorFitsSystemWindows(false);
+    } else {
+      w.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+          | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+    }
+    w.setStatusBarColor(Color.TRANSPARENT);
+    w.setNavigationBarColor(Color.TRANSPARENT);
+    w.setNavigationBarContrastEnforced(false);
+    WindowManager.LayoutParams lp = w.getAttributes();
+    // Into the cutout on every edge (API 30+); API 29 only knows the short edges.
+    lp.layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= 30
+        ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+    w.setAttributes(lp);
+    applyBarAppearance(getResources().getConfiguration());
+  }
+
+  // Dark status / navigation bar icons over a light neui palette, light ones
+  // over a dark palette (the palette follows the night mode).
+  private void applyBarAppearance(Configuration cfg) {
+    boolean night = (cfg.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+    Window w = getWindow();
+    if (Build.VERSION.SDK_INT >= 30) {
+      WindowInsetsController c = w.getInsetsController();
+      if (c == null) return;
+      int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+      c.setSystemBarsAppearance(night ? 0 : light, light);
+    } else {
+      View d = w.getDecorView();
+      int f = d.getSystemUiVisibility();
+      int light = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+      d.setSystemUiVisibility(night ? (f & ~light) : (f | light));
+    }
+  }
+
+  // The status bar, the navigation bar and the cutout, per edge (the larger
+  // of bar and cutout). Posted for every frame (frame 0): there is one surface.
+  private static void postInsets(WindowInsets insets) {
+    int l, t, r, b;
+    if (Build.VERSION.SDK_INT >= 30) {
+      Insets in = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+      l = in.left; t = in.top; r = in.right; b = in.bottom;
+    } else {
+      l = insets.getSystemWindowInsetLeft(); t = insets.getSystemWindowInsetTop();
+      r = insets.getSystemWindowInsetRight(); b = insets.getSystemWindowInsetBottom();
+      DisplayCutout cut = insets.getDisplayCutout();
+      if (cut != null) {
+        l = Math.max(l, cut.getSafeInsetLeft());  t = Math.max(t, cut.getSafeInsetTop());
+        r = Math.max(r, cut.getSafeInsetRight()); b = Math.max(b, cut.getSafeInsetBottom());
+      }
+    }
+    NeuiBridge.post(NeuiBridge.EV_INSETS, 0, l, t, r, b);
+  }
+
+  void setPointerIconType(int type) {
+    if (view != null) view.setPointerIconType(type);
+  }
+
+  // ---- Back ------------------------------------------------------------------------
+
+  // Back goes to the neui thread while a frame is up (EV_BACK: a close request
+  // with the APP_QUIT veto; Stage 4 puts "dismiss a popup, else close the top
+  // DIALOG" in front of it). Without a frame it finishes the Activity, as
+  // Back always did. Which callback delivers it, per API level:
+  //  - 29-32: onBackPressed (no OnBackInvokedDispatcher).
+  //  - 33-35: the OnBackInvokedCallback, because the manifest sets
+  //    android:enableOnBackInvokedCallback="true" (without it these releases
+  //    ignore the registration and call onBackPressed - which would also work).
+  //  - 36+ with target SDK 36: the OnBackInvokedCallback; onBackPressed is not
+  //    called there at all.
+  // Only API 36 has been run (plans/android-host.md, Stage 3 results).
+  private Object backCallback;
+
+  private void registerBack() {
+    if (Build.VERSION.SDK_INT < 33) return;
+    android.window.OnBackInvokedCallback cb = this::onBack;
+    backCallback = cb;
+    getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+        android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb);
+  }
+
+  private void onBack() {
+    int frame = view != null ? view.target.frameId : 0;
+    if (frame != 0 && !NeuiBridge.ending && !NeuiBridge.mainReturned) {
+      NeuiBridge.post(NeuiBridge.EV_BACK, frame, 0, 0, 0, 0);
+    } else {
+      finish();
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  @Override public void onBackPressed() {
+    onBack();
+  }
+
+  // ---- Keys ------------------------------------------------------------------------
+
+  /**
+   * Hardware keys neui has a use for are taken here, before any view; the
+   * rest (volume, media, a numpad key with Num Lock off ...) go on to Android
+   * so its own handling - or the key's fallback - still happens. The answer
+   * has to be given now, so it is the pure android_key_wanted, not neui's
+   * dispatch. BACK is Back (above), never a key.
+   */
+  @Override public boolean dispatchKeyEvent(KeyEvent e) {
+    final int code = e.getKeyCode(), action = e.getAction();
+    if (code != KeyEvent.KEYCODE_BACK
+        && (action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP)) {
+      final int meta = e.getMetaState();
+      final int unicode = e.getUnicodeChar(meta);
+      final int frame = view != null ? view.target.frameId : 0;
+      // No frame bound (before the first, after the last): nobody would get
+      // it, so Android keeps it.
+      if (frame != 0 && NeuiBridge.started && NeuiBridge.nativeKeyWanted(meta, code, unicode)) {
+        NeuiBridge.postInput(NeuiBridge.EV_KEY, frame, action, code, e.getRepeatCount(), unicode,
+                             meta, 0, e.getEventTime(), 0, 0, 0, 0);
+        return true;
+      }
+    }
+    return super.dispatchKeyEvent(e);
+  }
+
+  // ---- Configuration -------------------------------------------------------------
+
+  // The animator duration scale (Developer options, and Settings >
+  // Accessibility > Remove animations, which sets it to 0) is neui's reduced
+  // motion. A global setting with no configuration change of its own: watched
+  // once per process.
+  private static ContentObserver animatorObserver;
+
+  private void watchAnimatorScale() {
+    if (animatorObserver != null) return;
+    final android.content.Context app = getApplicationContext();
+    animatorObserver = new ContentObserver(NeuiBridge.ui) {
+      @Override public void onChange(boolean selfChange) {
+        // The same configuration every other path posts: the current
+        // Activity's (its night mode / font scale can differ from the
+        // application context's), the application's only between instances.
+        NeuiActivity a = NeuiBridge.activity;
+        NeuiBridge.postConfig(a != null ? a : app);
+      }
+    };
+    app.getContentResolver().registerContentObserver(
+        Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE), false, animatorObserver);
   }
 
   private String libraryName() {
@@ -147,6 +310,22 @@ public class NeuiActivity extends Activity {
     }
   }
 
+  // Visible / not visible: while stopped the neui thread holds its client
+  // timers (as a suspended iOS app or a hidden browser tab does) and its
+  // session clock (there is no surface to show it on). Counted over the
+  // instances: a relaunch can start the new one before the old one stops.
+  private static int startedInstances;
+
+  @Override protected void onStart() {
+    super.onStart();
+    if (startedInstances++ == 0) NeuiBridge.post(NeuiBridge.EV_START, 0, 0, 0, 0, 0);
+  }
+
+  @Override protected void onStop() {
+    if (--startedInstances == 0) NeuiBridge.post(NeuiBridge.EV_STOP, 0, 0, 0, 0, 0);
+    super.onStop();
+  }
+
   @Override protected void onResume() {
     super.onResume();
     NeuiBridge.post(NeuiBridge.EV_RESUME, 0, 0, 0, 0, 0);
@@ -159,24 +338,28 @@ public class NeuiActivity extends Activity {
 
   @Override public void onWindowFocusChanged(boolean hasFocus) {
     super.onWindowFocusChanged(hasFocus);
-    int frame;
-    synchronized (view.target.lock) { frame = view.target.frameId; }
+    int frame = view.target.frameId;   // volatile: the UI thread never waits on the frame lock
     if (frame != 0) NeuiBridge.post(NeuiBridge.EV_FOCUS, frame, hasFocus ? 1 : 0, 0, 0, 0);
   }
 
   @Override public void onConfigurationChanged(Configuration config) {
     super.onConfigurationChanged(config);
-    // A new density arrives here; a new size follows through surfaceChanged.
-    NeuiBridge.post(NeuiBridge.EV_DENSITY, 0, NeuiBridge.density(), 0, 0, 0);
+    // Density, night mode and font scale arrive here (a new size follows
+    // through surfaceChanged); the neui thread applies whichever changed.
+    applyBarAppearance(config);
+    NeuiBridge.postConfig(this);
   }
 
   @Override protected void onDestroy() {
+    if (Build.VERSION.SDK_INT >= 33 && backCallback != null)
+      getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
+          (android.window.OnBackInvokedCallback) backCallback);
     instances.remove(this);
     if (NeuiBridge.activity == this)
       NeuiBridge.activity = instances.isEmpty() ? null : instances.get(instances.size() - 1);
-    // Back (until Stage 4 routes it to neui) or finish(), and no other
-    // instance left to show the frames: the session ends, the frames close
-    // without a veto. A recreation or the system reclaiming a stopped
+    // finish() (by the app or the system; Back is a close request with a veto
+    // while a frame is up, see onBack), and no other instance left to show the
+    // frames: the session ends, the frames close without a veto. A recreation or the system reclaiming a stopped
     // instance is not finishing, and the frames wait for the next surface.
     boolean another = false;
     for (NeuiActivity a : instances) if (!a.isFinishing()) another = true;

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The input harness (java/org/neui/test/InputHarness.java): Java only, run
+     as an Instrumentation of the test-only client APK (input_client.cpp), in
+     that APK's process. Both APKs carry the build's debug key, which
+     instrumenting another package requires. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          package="@NEUI_APK_PACKAGE@">
+  <uses-sdk android:minSdkVersion="@NEUI_APK_MIN_SDK@" android:targetSdkVersion="@NEUI_APK_TARGET_SDK@"/>
+  <application android:label="@NEUI_APK_LABEL@" android:hasCode="true"/>
+  <instrumentation android:name="org.neui.test.InputHarness"
+                   android:targetPackage="org.neui.tests.input_client"/>
+</manifest>

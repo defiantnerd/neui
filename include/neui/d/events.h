@@ -67,7 +67,7 @@ extern "C" {
     NEUI_EVENT_WIDGET_PAINT             = DEF_WIDGET_EVENT(7),  // NEUI_W_CUSTOMDRAW: client draws via backend/ctx
     NEUI_EVENT_ATTR_CHANGED             = DEF_WIDGET_EVENT(8),  // behavior wrote an attr (user-driven)
     NEUI_EVENT_SCROLL_CHANGED           = DEF_WIDGET_EVENT(9),  // scrolling SECTION's offset moved
-    NEUI_EVENT_METRICS_CHANGED          = DEF_WIDGET_EVENT(0xA),// platform layout metrics changed (iOS Dynamic Type / rotation / safe-area)
+    NEUI_EVENT_METRICS_CHANGED          = DEF_WIDGET_EVENT(0xA),// platform layout metrics changed (iOS Dynamic Type / Android font scale / rotation / safe-area)
     NEUI_EVENT_GESTURE_BEGIN            = DEF_WIDGET_EVENT(0xB),// user grabbed a value control (see neui_event_gesture_t)
     NEUI_EVENT_GESTURE_END              = DEF_WIDGET_EVENT(0xC),// user released it (always paired with a BEGIN)
     NEUI_EVENT_POPUP_DISMISSED          = DEF_WIDGET_EVENT(0xD),// a NEUI_W_POPUPSURFACE closed (see neui_event_popup_t)
@@ -148,7 +148,9 @@ extern "C" {
   // before it reaches the application. Likewise NEUI_MK_ALT is Mod1 on X11 (the
   // Alt key on every common keymap), and a Linux window manager may reserve
   // Alt-drag for moving windows. The iOS hosts are touch-driven: they report
-  // LBUTTON while a finger is down and no modifier bits at all. A web wheel event
+  // LBUTTON while a finger is down and no modifier bits at all. The Android host
+  // reports LBUTTON for a finger or stylus contact and the modifiers of a
+  // hardware keyboard, and a mouse's own buttons as on the desktop. A web wheel event
   // carries every modifier except Shift (a browser converts Shift + wheel to a
   // horizontal scroll itself; see hosts/shared/web/keys_web.h).
   //
@@ -231,8 +233,9 @@ extern "C" {
     // this platform cannot tell". Only macOS can answer
     // (NSEvent.isDirectionInvertedFromDevice). Windows applies the
     // Precision-Touchpad "reverse scrolling direction" setting in the driver with
-    // no queryable API, and on Linux libinput applies natural-scroll in the input
-    // stack before XI2 valuators reach us - on both, a user who inverts scrolling
+    // no queryable API, on Linux libinput applies natural-scroll in the input
+    // stack before XI2 valuators reach us, and Android hands the app its scroll
+    // axes already in the device's direction - on all three, a user who inverts scrolling
     // system-wide inverts neui's value controls with it, and neui cannot know.
     int is_flipped;
   } neui_event_wheel_t;
@@ -427,15 +430,17 @@ extern "C" {
 
   // Platform layout metrics changed (NEUI_EVENT_METRICS_CHANGED). Fired when
   // the values returned by the metrics API (NEUI_API_METRICS) change - on iOS
-  // when the Dynamic Type content-size category changes, or on rotation /
-  // safe-area change. Desktop hosts do not fire this today (metrics are
+  // when the Dynamic Type content-size category changes, on Android when the
+  // system font scale changes, and on both on rotation / safe-area (system bar,
+  // display cutout) change. Desktop hosts do not fire this today (metrics are
   // static there). `widget` is the frame whose client should re-run its
   // responsive layout; `ui_scale` is the new UI scale, inline so a handler need
   // not call back into the API.
   //
   // CAUTION - two different scales reach this field, and they ask for OPPOSITE
   // responses:
-  //   - iOS Dynamic Type (the value metrics_api->ui_scale returns): the client's
+  //   - iOS Dynamic Type / the Android font scale (the value metrics_api->ui_scale
+  //     returns): the client's
   //     logical space is unchanged but default text got bigger, so a handler
   //     that lays out by hand SHOULD re-scale.
   //   - a frame's NEUI_ATTR_UI_SCALE zoom (crossplatform host): everything

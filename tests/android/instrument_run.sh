@@ -17,11 +17,12 @@
 #
 # What it leaves behind on the device: the APKs stay installed (nothing is
 # uninstalled, except an installed copy signed with another key, which is
-# replaced - see below). The system settings accelerometer_rotation and
-# user_rotation are snapshotted here and put back on every exit, also when
-# the runner crashed or this script is interrupted (the harness restores them
-# itself too, but an in-process `finally` does not survive a native crash or a
-# ctest timeout). The platform harness (AndroidSmoke) clears logcat.
+# replaced - see below). The settings a harness changes - accelerometer_rotation,
+# user_rotation, font_scale, the night mode and the display-cutout emulation
+# overlay - are snapshotted here and put back on every exit, also when the
+# runner crashed or this script is interrupted (the harnesses restore them
+# themselves too, but an in-process `finally` does not survive a native crash).
+# A ctest timeout ends this script with SIGKILL, which no trap survives. The platform harness (AndroidSmoke) clears logcat.
 
 set -uo pipefail
 
@@ -51,11 +52,41 @@ if ! adb get-state </dev/null >/dev/null 2>&1; then
 fi
 accel=$(setting accelerometer_rotation)
 user=$(setting user_rotation)
+font=$(setting font_scale)
+# "Night mode: no" -> no (yes / auto / custom ...).
+night=$(adb shell cmd uimode night </dev/null 2>/dev/null | tr -d '\r' | sed -n 's/.*: *//p')
+# The display-cutout emulation overlay that is on, if any.
+enabled_cutout() {
+  adb shell cmd overlay list </dev/null 2>/dev/null | tr -d '\r' \
+    | sed -n 's/^ *\[x\] *\(.*display\.cutout\.emulation.*\)$/\1/p' | head -n 1
+}
+cutout=$(enabled_cutout)
 restore() {
   [ -n "$accel" ] && [ "$accel" != null ] \
     && adb shell settings put system accelerometer_rotation "$accel" </dev/null >/dev/null 2>&1
   [ -n "$user" ] && [ "$user" != null ] \
     && adb shell settings put system user_rotation "$user" </dev/null >/dev/null 2>&1
+  # Font scale and night mode only when a harness left them changed (a
+  # write is a configuration change for every running app).
+  if [ "$(setting font_scale)" != "$font" ]; then
+    if [ -n "$font" ] && [ "$font" != null ]; then
+      adb shell settings put system font_scale "$font" </dev/null >/dev/null 2>&1
+    else
+      adb shell settings delete system font_scale </dev/null >/dev/null 2>&1
+    fi
+  fi
+  local now
+  now=$(adb shell cmd uimode night </dev/null 2>/dev/null | tr -d '\r' | sed -n 's/.*: *//p')
+  [ -n "$night" ] && [ "$now" != "$night" ] \
+    && adb shell cmd uimode night "$night" </dev/null >/dev/null 2>&1
+  now=$(enabled_cutout)
+  if [ "$now" != "$cutout" ]; then
+    [ -n "$now" ] && adb shell cmd overlay disable "$now" </dev/null >/dev/null 2>&1
+    [ -n "$cutout" ] && adb shell cmd overlay enable "$cutout" </dev/null >/dev/null 2>&1
+    # No wait here: whether the change has reached the app windows can only
+    # be seen from inside an app (InputHarness waits on its client's insets);
+    # this is the fallback for a harness that crashed before doing that.
+  fi
   return 0
 }
 trap restore EXIT

@@ -92,6 +92,11 @@ static const char* const k_font_candidates[] = {
 #ifdef _WIN32
   "C:\\Windows\\Fonts\\comic.ttf",   // Comic Sans - obviously not the default
   "C:\\Windows\\Fonts\\consolab.ttf",
+#elif defined(__ANDROID__)
+  // The system's own font files (the APK ships none): distinctive ones first.
+  "/system/fonts/ComingSoon.ttf",
+  "/system/fonts/DancingScript-Regular.ttf",
+  "/system/fonts/NotoSerif-Regular.ttf",
 #elif defined(__APPLE__)
   "/System/Library/Fonts/Supplemental/Comic Sans MS.ttf",
   "/System/Library/Fonts/Supplemental/Georgia.ttf",

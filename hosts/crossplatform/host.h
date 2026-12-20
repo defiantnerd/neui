@@ -1613,6 +1613,13 @@ namespace xpl_host
     // down by this; the Linux RESIZE path subtracts it from the reported size.
     int  frame_top_inset(uint32_t frame_index);
 
+    // Where the in-frame band starts (logical px from the frame's top): below
+    // the platform's extra top inset (platform_frame_extra_top_inset - a
+    // status bar the frame is drawn under, Android), so the band sits between
+    // that inset and the content. 0 on every platform whose extra inset is 0
+    // (Linux, the web); 0 too where no band is drawn.
+    int  menubar_band_top(uint32_t frame_index);
+
     // Usable content area of a widget in its own coordinate space (logical px).
     // For a frame this excludes any in-frame menubar band (origin (0, inset),
     // size (w, h-inset)); otherwise (0, 0, width, height). Out-pointers may be
