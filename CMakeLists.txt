@@ -230,6 +230,12 @@ endif()
 if(EMSCRIPTEN)
   add_subdirectory("backends/canvas2d")
 endif()
+if(ANDROID)
+  add_subdirectory("backends/hwui")
+  # The Gradle-free APK pipeline (neui_android_apk), used by the examples and
+  # the Android test APKs.
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/NeuiAndroid.cmake")
+endif()
 # LVGL backend + platform prototype - gated; FetchContent of LVGL lives in the
 # subdirectory. Must fail hard on platforms that can't run the LVGL host.
 if(NEUI_WITH_LVGL)
@@ -309,6 +315,9 @@ if(NEUI_BUILD_EXAMPLES AND NOT NEUI_IOS)
 # (myimage@2x.png) is escaped as '@@' here.
 # WEB_MODULE makes it an ES module for embedding (.mjs + .wasm, no page):
 # examples/web/neui-web.js mounts it into an element of any page (Stage 7).
+# On Android the example is a shared library that org.neui.NeuiActivity loads,
+# packaged as an APK (target <name>_apk, cmake/NeuiAndroid.cmake), and the
+# WEB_PRELOAD pairs are its APK assets ("<src>|<path under assets/>").
 function(neui_link_example name)
   cmake_parse_arguments(EX "WEB_MODULE" "" "WEB_PRELOAD" ${ARGN})
   target_link_libraries(${name} PRIVATE neui neui-xplhost)
@@ -344,11 +353,19 @@ function(neui_link_example name)
       target_link_options(${name} PRIVATE "SHELL:--preload-file ${src}@${dst}")
     endforeach()
   endif()
+  if(ANDROID)
+    # -u pulls the app entry (JNI_OnLoad, hosts/crossplatform/android_main.cpp,
+    # which calls the client's main) out of neui-xplhost, as the C runtime
+    # pulls WinMain out of neui-win32host.
+    target_link_options(${name} PRIVATE "-Wl,-u,JNI_OnLoad")
+    neui_android_apk(${name} LIBRARY ${name} ASSETS ${EX_WEB_PRELOAD})
+  endif()
 endfunction()
 
 # The usual example: a GUI executable per platform (the WIN32 subsystem on
 # Windows, MSVC also embedding the shared manifest via neui_example.rc; an app
-# bundle on macOS; a plain executable elsewhere), linked by neui_link_example.
+# bundle on macOS; a shared library on Android, loaded by the APK's Activity; a
+# plain executable elsewhere), linked by neui_link_example.
 function(neui_add_example name)
   cmake_parse_arguments(EX "" "" "SOURCES;WEB_PRELOAD" ${ARGN})
   if(MSVC)
@@ -360,6 +377,8 @@ function(neui_add_example name)
     add_executable(${name} WIN32 ${EX_SOURCES})
   elseif(APPLE)
     add_executable(${name} MACOSX_BUNDLE ${EX_SOURCES})
+  elseif(ANDROID)
+    add_library(${name} SHARED ${EX_SOURCES})
   else()
     add_executable(${name} ${EX_SOURCES})
   endif()
@@ -421,6 +440,8 @@ elseif(APPLE)
   # the IMAGE widget and the compound demo's background asset.
   set_target_properties(neui_example PROPERTIES
     XCODE_ATTRIBUTE_COMBINE_HIDPI_IMAGES NO)
+elseif(ANDROID)
+  add_library(neui_example SHARED examples/main.cpp)
 else()
   add_executable(neui_example examples/main.cpp)
 endif()
@@ -658,6 +679,8 @@ endif()
 # C API stays usable from a one-file client.
 if(WIN32)
   add_executable(readme_example WIN32 examples/readme_example.c)
+elseif(ANDROID)
+  add_library(readme_example SHARED examples/readme_example.c)
 else()
   add_executable(readme_example examples/readme_example.c)
 endif()

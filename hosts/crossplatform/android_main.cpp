@@ -1,0 +1,103 @@
+// The Android entry point of a neui application: JNI_OnLoad registers the
+// natives of org.neui.NeuiBridge, and NeuiActivity's first onCreate starts the
+// neui thread, which calls the client's main(int, char**) - the counterpart of
+// hosts/win32/winmain.cpp (plans/android-host.md, decision 4).
+//
+// An object of its own, pulled out of neui-xplhost only where the link asks
+// for JNI_OnLoad: neui_link_example adds `-u JNI_OnLoad` to an app's shared
+// library. A library that embeds neui some other way (a plugin with its own
+// JNI_OnLoad) never gets it, and never needs a main().
+
+#include <jni.h>
+#include <pthread.h>
+#include <android/log.h>
+
+#include <string>
+#include <vector>
+
+#include "../../backends/hwui/hwui_backend.h"
+
+// The client's main, called on the neui thread.
+int main(int argc, char** argv);
+
+namespace xpl_host
+{
+  // platform_android.cpp
+  bool android_jni_init(JNIEnv* env);
+  void android_post(int type, int frame, float a, float b, float c, float d);
+  void android_main_returned(int code);
+}
+
+namespace
+{
+  JavaVM* g_vm = nullptr;
+  std::vector<std::string>* g_args = nullptr;
+
+  void* neui_thread(void*)
+  {
+    JNIEnv* env = nullptr;
+    JavaVMAttachArgs attach = { JNI_VERSION_1_6, "neui", nullptr };
+    if (g_vm->AttachCurrentThread(&env, &attach) != JNI_OK) {
+      __android_log_print(ANDROID_LOG_ERROR, "neui", "cannot attach the neui thread to the VM");
+      return nullptr;
+    }
+    std::vector<char*> argv;
+    for (auto& a : *g_args) argv.push_back(&a[0]);
+    argv.push_back(nullptr);
+    const int code = main(static_cast<int>(g_args->size()), argv.data());
+    xpl_host::android_main_returned(code);
+    g_vm->DetachCurrentThread();
+    return nullptr;
+  }
+
+  void JNICALL native_start(JNIEnv* env, jclass, jobjectArray args)
+  {
+    if (g_args) return;   // once per process
+    g_args = new std::vector<std::string>();
+    const jsize n = args ? env->GetArrayLength(args) : 0;
+    for (jsize i = 0; i < n; ++i) {
+      auto s = static_cast<jstring>(env->GetObjectArrayElement(args, i));
+      const char* c = s ? env->GetStringUTFChars(s, nullptr) : nullptr;
+      g_args->emplace_back(c ? c : "");
+      if (c) env->ReleaseStringUTFChars(s, c);
+      if (s) env->DeleteLocalRef(s);
+    }
+    if (g_args->empty()) g_args->emplace_back("neui");
+    // A desktop main thread's stack, not a pthread's default: paint recursion,
+    // mujson's depth cap and the .nsl compiler all go deep.
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t t;
+    if (pthread_create(&t, &attr, neui_thread, nullptr) != 0)
+      __android_log_print(ANDROID_LOG_ERROR, "neui", "cannot start the neui thread");
+    pthread_attr_destroy(&attr);
+  }
+
+  void JNICALL native_post(JNIEnv*, jclass, jint type, jint frame, jfloat a, jfloat b,
+                           jfloat c, jfloat d)
+  {
+    xpl_host::android_post(type, frame, a, b, c, d);
+  }
+}
+
+// Runs on the UI thread, inside System.loadLibrary: the one place where the
+// app's classes can be found by name, so every class the native side needs is
+// looked up here.
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*)
+{
+  g_vm = vm;
+  JNIEnv* env = nullptr;
+  if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
+  jclass bridge = env->FindClass("org/neui/NeuiBridge");
+  if (!bridge) return JNI_ERR;
+  static const JNINativeMethod methods[] = {
+    { "nativeStart", "([Ljava/lang/String;)V", reinterpret_cast<void*>(native_start) },
+    { "nativePost",  "(IIFFFF)V",              reinterpret_cast<void*>(native_post) },
+  };
+  if (env->RegisterNatives(bridge, methods, 2) != JNI_OK) return JNI_ERR;
+  env->DeleteLocalRef(bridge);
+  if (!neui_hwui_backend::jni_init(env) || !xpl_host::android_jni_init(env)) return JNI_ERR;
+  return JNI_VERSION_1_6;
+}

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The manifest of an example APK, filled in by neui_android_apk
+     (cmake/NeuiAndroid.cmake). configChanges lists every change the compile
+     SDK (android-36) can hand to a running Activity, so rotation, density,
+     keyboard, night mode, font scale / weight and the rest arrive as a new
+     surface size (RESIZE) or a configuration record instead of a restart.
+     Flags an older platform does not know are ignored there. A recreation
+     that still happens (a change a newer platform adds, a stopped Activity
+     reclaimed) is survived anyway - see NeuiActivity. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          package="@NEUI_APK_PACKAGE@">
+  <uses-sdk android:minSdkVersion="@NEUI_APK_MIN_SDK@" android:targetSdkVersion="@NEUI_APK_TARGET_SDK@"/>
+  <application android:label="@NEUI_APK_LABEL@"
+               android:hasCode="true"
+               android:extractNativeLibs="true"
+               android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+    <activity android:name="org.neui.NeuiActivity"
+              android:exported="true"
+              android:launchMode="singleTask"
+              android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|density|layoutDirection|colorMode|fontWeightAdjustment|grammaticalGender">
+      <meta-data android:name="org.neui.lib_name" android:value="@NEUI_APK_LIBRARY@"/>
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>

@@ -520,6 +520,64 @@ if(EMSCRIPTEN)
   target_link_libraries(neui_canvas2d_smoke PRIVATE neui-backend-canvas2d)
 endif()
 
+# Android-only: the HWUI backend's smoke test (the twin of neui_cairo_smoke
+# below) and the platform harness. Both need the Android framework, so each is
+# an APK run as an Instrumentation by tests/android/instrument_run.sh, which
+# installs it on the attached device or emulator and turns the result into an
+# exit status - so `ctest` on an Android build runs them like neui_tests.
+if(ANDROID)
+  add_library(neui_hwui_smoke SHARED hwui_backend_smoke.cpp)
+  target_include_directories(neui_hwui_smoke PRIVATE ${PROJECT_SOURCE_DIR}/include)
+  target_compile_features(neui_hwui_smoke PRIVATE cxx_std_17)
+  target_link_libraries(neui_hwui_smoke PRIVATE neui-backend-hwui log)
+  neui_android_apk(neui_hwui_smoke LIBRARY neui_hwui_smoke
+    PACKAGE org.neui.tests.hwui_smoke
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/HwuiSmokeManifest.xml.in"
+    JAVA_SOURCES android/java/org/neui/test/HwuiSmoke.java)
+  if(CMAKE_HOST_UNIX)
+    add_test(NAME neui_hwui_smoke
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
+                     org.neui.tests.hwui_smoke/org.neui.test.HwuiSmoke
+                     "${CMAKE_BINARY_DIR}/apk/neui_hwui_smoke/neui_hwui_smoke.apk")
+    set_tests_properties(neui_hwui_smoke PROPERTIES TIMEOUT 120)
+  endif()
+
+  # The app quitting by itself and relaunched right after: a test-only client
+  # (tests/android/quit_client.cpp) and a script that watches the processes.
+  add_library(neui_quit_client SHARED android/quit_client.cpp)
+  target_link_libraries(neui_quit_client PRIVATE neui neui-xplhost)
+  target_link_options(neui_quit_client PRIVATE "-Wl,-u,JNI_OnLoad")
+  neui_android_apk(neui_quit_client LIBRARY neui_quit_client PACKAGE org.neui.tests.quit_client)
+  if(CMAKE_HOST_UNIX)
+    add_test(NAME neui_quit_relaunch
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/quit_relaunch.sh"
+                     "${CMAKE_BINARY_DIR}/apk/neui_quit_client/neui_quit_client.apk")
+    set_tests_properties(neui_quit_relaunch PROPERTIES RUN_SERIAL ON TIMEOUT 180)
+  endif()
+
+  # The platform harness drives neui_path_example on the device's screen
+  # (PixelCopy, the screen, gfxinfo, Home + return, rotation). The expected
+  # pixels are the example's own colours in dp: the even-odd ring's hole and
+  # band, the inside of the leaf, and the canvas.
+  if(NEUI_BUILD_EXAMPLES)
+    set(NEUI_ANDROID_SMOKE_TARGET "${NEUI_ANDROID_PACKAGE_PREFIX}.neui_path_example")
+    neui_android_apk(neui_android_smoke NO_GLUE
+      PACKAGE org.neui.tests.android_smoke
+      MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/AndroidSmokeManifest.xml.in"
+      JAVA_SOURCES android/java/org/neui/test/AndroidSmoke.java)
+    if(CMAKE_HOST_UNIX)
+      add_test(NAME neui_android_smoke
+               COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
+                       org.neui.tests.android_smoke/org.neui.test.AndroidSmoke
+                       "${CMAKE_BINARY_DIR}/apk/neui_path_example/neui_path_example.apk"
+                       "${CMAKE_BINARY_DIR}/apk/neui_android_smoke/neui_android_smoke.apk"
+                       -- -e expect "300,90,FF1E232B/300,49,FFF59E4E/80,90,FF4E9CF5/200,200,FF1E232B")
+      # It turns the screen: never alongside another test that looks at it.
+      set_tests_properties(neui_android_smoke PROPERTIES RUN_SERIAL ON TIMEOUT 180)
+    endif()
+  endif()
+endif()
+
 # Linux-only: Cairo software backend offscreen smoke test. Unlike neui_tests
 # this links a real backend (neui-backend-cairo), so it is gated to the
 # platforms where that backend is built (Emscripten sets UNIX too, but has
