@@ -1053,6 +1053,11 @@ namespace xpl_host
     uint32_t idx = WidgetToIndex(widget);
     if (!s->_widgets.exists(idx)) return 0;
     auto& wd = s->_widgets[idx];
+    // Writing the value a key already holds changes nothing on screen: every
+    // side effect below still runs, only the repaint request is skipped. A
+    // client that writes the same attr from every WIDGET_PREUPDATE would
+    // otherwise schedule the next frame from each frame and never go idle.
+    const bool unchanged = wd.attrs && wd.attrs->holds_int(key, value);
     neui_detail::ensure_attrs(wd.attrs).set_int(key, value);
 
     // Live-update of size constraints on frames. Win32 reads attrs directly
@@ -1075,7 +1080,7 @@ namespace xpl_host
     // NEUI_ATTR_TRISTATE, NEUI_ATTR_STEPS etc.), so a runtime change has
     // to invalidate the owning frame. Frames handle their own side
     // effects above (size constraints).
-    invalidate_owning_frame(s, idx);
+    if (!unchanged) invalidate_owning_frame(s, idx);
     return 1;
   }
 
@@ -1107,11 +1112,16 @@ namespace xpl_host
     // so a client can see that its value was not understood instead of getting
     // its own typo echoed back. <neui/d/attrs.h> documents this round-trip; the
     // claim was false until the normalisation moved here.
+    // Unchanged (as stored - the cursor canonicalised): only the repaint
+    // request is skipped below, see a_set_int.
+    bool unchanged;
     if (!strcmp(key, NEUI_ATTR_CURSOR)) {
       const int kind = neui_detail::cursor_kind_from_name(value);
-      neui_detail::ensure_attrs(wd.attrs)
-        .set_string(key, neui_detail::cursor_kind_name(kind));
+      const char* canon = neui_detail::cursor_kind_name(kind);
+      unchanged = wd.attrs && wd.attrs->holds_string(key, canon);
+      neui_detail::ensure_attrs(wd.attrs).set_string(key, canon);
     } else {
+      unchanged = wd.attrs && wd.attrs->holds_string(key, value);
       neui_detail::ensure_attrs(wd.attrs).set_string(key, value);
     }
 
@@ -1136,7 +1146,7 @@ namespace xpl_host
     // change has to invalidate the owning frame. Frames go through the
     // icon_path branch above for their one live-update key; everything
     // else just invalidates the parent frame.
-    invalidate_owning_frame(s, idx);
+    if (!unchanged) invalidate_owning_frame(s, idx);
     return 1;
   }
 
@@ -1211,6 +1221,10 @@ namespace xpl_host
         stored = static_cast<float>(sidx) / static_cast<float>(steps - 1);
       }
     }
+    // Unchanged (as stored, after the clamp / snap): only the generic repaint
+    // request at the end is skipped, see a_set_int. The UI_SCALE branch below
+    // is left exactly as it was.
+    const bool unchanged = wd.attrs && wd.attrs->holds_float(key, stored);
     neui_detail::ensure_attrs(wd.attrs).set_float(key, stored);
 
     // NEUI_ATTR_UI_SCALE on a frame: the only float attr with native side
@@ -1252,7 +1266,7 @@ namespace xpl_host
     // SLIDER, NEUI_ATTR_ROTATION on IMAGE, etc.). Invalidate the owning
     // frame so the next paint pulls fresh values. Other frame float attrs
     // aren't read in paint, so skip them for symmetry.
-    invalidate_owning_frame(s, idx);
+    if (!unchanged) invalidate_owning_frame(s, idx);
     return 1;
   }
 
@@ -2874,13 +2888,30 @@ namespace xpl_host
     return pack_asset(s->_session_id, slot);
   }
 
+  // A font registered or unregistered changes what a NEUI_ATTR_FONT_FAMILY
+  // already set on a widget resolves to, without that attr changing - and an
+  // unchanged attr re-set requests no repaint (a_set_*). So the font change
+  // itself repaints this session's frames (one full-frame request each; fonts
+  // are registered rarely).
+  static void repaint_frames_for_font_change(Session* s)
+  {
+    for (uint32_t idx = s->_widgets.child(0); idx != 0; idx = s->_widgets.next(idx)) {
+      if (!s->_widgets.exists(idx)) continue;
+      auto& wd = s->_widgets[idx];
+      if (wd.is_frame() && wd.native_handle) platform_invalidate(wd.native_handle);
+    }
+  }
+
   static void NEUI_ABI as_destroy(neui_session_t session, neui_asset_t asset)
   {
     auto* s = get_session(session);
     if (!s) return;
     if (asset.id == asset_none.id) return;
     if (((asset.id >> 16) & 0xffff) != (s->_session_id & 0xffff)) return;
+    const auto* e = s->_asset_manager.get_slot(asset.id & 0xffff);
+    const bool font = e && e->kind == NEUI_ASSET_KIND_FONT;
     s->_asset_manager.release_slot(asset.id & 0xffff, s->_backend);
+    if (font) repaint_frames_for_font_change(s);   // see as_create_font
   }
 
   static bool NEUI_ABI as_get_size(neui_session_t session, neui_asset_t asset,
@@ -3050,6 +3081,7 @@ namespace xpl_host
     if (!s || !data || len == 0) return asset_none;
     uint32_t slot = s->_asset_manager.allocate_font(data, len, s->_backend);
     if (slot == 0) return asset_none;
+    repaint_frames_for_font_change(s);
     return pack_asset(s->_session_id, slot);
   }
 
@@ -3061,6 +3093,7 @@ namespace xpl_host
     uint32_t slot = s->_asset_manager.allocate_font_from_file(path_utf8,
                                                               s->_backend);
     if (slot == 0) return asset_none;
+    repaint_frames_for_font_change(s);
     return pack_asset(s->_session_id, slot);
   }
 

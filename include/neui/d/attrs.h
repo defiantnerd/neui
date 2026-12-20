@@ -687,6 +687,11 @@ enum {
 typedef struct neui_attr_api {
   uint32_t neui_version;
 
+  // Repaint (crossplatform host): a set_int / set_string / set_float that
+  // changes the stored value repaints the widget; re-setting the value a key
+  // already holds requests no repaint (its other effects still apply) - call
+  // widgets->invalidate to force one. See docs/attributes.md.
+
   // Integer (bool / enum) attributes.
   // Returns 1 on success, 0 on failure (bad widget, bad key).
   int         (NEUI_ABI *set_int)    (neui_session_t session, neui_widget_t widget,

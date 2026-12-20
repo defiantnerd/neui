@@ -216,6 +216,23 @@ namespace neui_detail
       return _map.find(key) != _map.end();
     }
 
+    // Whether `key` already holds exactly this value, as this kind (an INT
+    // 1 is not a FLOAT 1.0f; a NaN never equals itself). The attr setters use
+    // it to skip a repaint that would show nothing new.
+    bool holds_int(const std::string& key, int32_t v) const {
+      auto it = _map.find(key);
+      return it != _map.end() && it->second.kind == AttrValue::INT32 && it->second.i == v;
+    }
+    bool holds_float(const std::string& key, float v) const {
+      auto it = _map.find(key);
+      return it != _map.end() && it->second.kind == AttrValue::FLOAT && it->second.f == v;
+    }
+    bool holds_string(const std::string& key, const char* v) const {
+      auto it = _map.find(key);
+      return it != _map.end() && it->second.kind == AttrValue::STRING &&
+             it->second.s == (v ? v : "");
+    }
+
     bool remove(const std::string& key) {
       return _map.erase(key) > 0;
     }

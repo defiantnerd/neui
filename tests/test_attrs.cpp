@@ -2,6 +2,7 @@
 
 #include "attrs.h"
 
+#include <cmath>
 #include <cstring>
 #include <memory>
 
@@ -135,4 +136,33 @@ TEST_CASE("ui_scale clamp: out-of-range values pin to the documented bounds")
   CHECK_APPROX(clamp_ui_scale(bag), (double)NEUI_UI_SCALE_MIN);
   bag.set_float(NEUI_ATTR_UI_SCALE, 1000.0f);
   CHECK_APPROX(clamp_ui_scale(bag), (double)NEUI_UI_SCALE_MAX);
+}
+
+TEST_CASE("AttrBag::holds_*: the exact value as the exact kind")
+{
+  // The xpl attr setters skip their repaint request when a write would
+  // store what is already there (widgets.cpp a_set_*); these decide that.
+  AttrBag b;
+  CHECK(!b.holds_int("k", 0));                 // absent
+  CHECK(!b.holds_float("absent", 0.0f));
+  CHECK(!b.holds_string("absent", ""));
+  CHECK(!b.holds_string("absent", nullptr));
+  b.set_int("k", 7);
+  CHECK(b.holds_int("k", 7));
+  CHECK(!b.holds_int("k", 8));
+  CHECK(!b.holds_float("k", 7.0f));            // an INT 7 is not a FLOAT 7
+  b.set_float("f", 0.25f);
+  CHECK(b.holds_float("f", 0.25f));
+  CHECK(!b.holds_float("f", 0.2500001f));
+  CHECK(!b.holds_int("f", 0));
+  b.set_float("nan", std::nanf(""));
+  CHECK(!b.holds_float("nan", std::nanf("")));  // a NaN never equals itself: repaint
+  b.set_string("s", "0.50");
+  CHECK(b.holds_string("s", "0.50"));
+  CHECK(!b.holds_string("s", "0.51"));
+  CHECK(!b.holds_string("s", nullptr));
+  b.set_string("e", nullptr);                  // stored as ""
+  CHECK(b.holds_string("e", nullptr));
+  CHECK(b.holds_string("e", ""));
+  CHECK(!b.holds_string("k", "7"));
 }
