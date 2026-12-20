@@ -10,11 +10,12 @@
 // (<neui/d/keys.h>), delivered as NEUI_EVENT_KEYDOWN / NEUI_EVENT_KEYUP when a
 // modifier is pressed or released on its own.
 //
-// Like mouse_modifiers.h this is the portable, Tier-1 tested core of three
-// platform translations, written over plain integers so the one machine that
-// builds the suite covers all of them. The OS-header-specific wrappers live in
-// hosts/shared/{win32/keys_win32.h,macos/keys_macos.h,linux/keys_linux.h}, which
-// static_assert that the raw constants below are the SDKs' own.
+// Like mouse_modifiers.h this is the portable, Tier-1 tested core of the
+// platform translations (Win32, X11, macOS, Android), written over plain integers
+// so the one machine that builds the suite covers all of them. The OS-header-
+// specific wrappers live in hosts/shared/{win32/keys_win32.h,macos/keys_macos.h,
+// linux/keys_linux.h,android/keys_android.h}, which static_assert that the raw
+// constants below are the SDKs' own.
 //
 // THE CONTRACT every platform layer implements with these:
 //   - one KEYDOWN when a modifier goes down, one KEYUP when it comes up; a held
@@ -109,6 +110,35 @@ namespace neui_detail
     return n;
   }
 
+  // ---- Android -------------------------------------------------------------
+
+  // AKEYCODE_* of the modifier keys (<android/keycodes.h>); keys_android.h
+  // static_asserts them. Android has a code per side and no generic one.
+  namespace android_keycode
+  {
+    constexpr int32_t kAltLeft    = 57;    // AKEYCODE_ALT_LEFT
+    constexpr int32_t kAltRight   = 58;    // AKEYCODE_ALT_RIGHT
+    constexpr int32_t kShiftLeft  = 59;    // AKEYCODE_SHIFT_LEFT
+    constexpr int32_t kShiftRight = 60;    // AKEYCODE_SHIFT_RIGHT
+    constexpr int32_t kCtrlLeft   = 113;   // AKEYCODE_CTRL_LEFT
+    constexpr int32_t kCtrlRight  = 114;   // AKEYCODE_CTRL_RIGHT
+    constexpr int32_t kMetaLeft   = 117;   // AKEYCODE_META_LEFT
+    constexpr int32_t kMetaRight  = 118;   // AKEYCODE_META_RIGHT
+  }
+
+  // The modifier key codes, either side one code. Not modifiers neui reports: Caps
+  // / Num / Scroll Lock, SYM, FUNCTION (Fn). Returns 0 for any other key code.
+  inline uint32_t android_keycode_to_modifier_key(int32_t akeycode)
+  {
+    switch (akeycode) {
+      case android_keycode::kShiftLeft: case android_keycode::kShiftRight: return NEUI_KEY_SHIFT;
+      case android_keycode::kCtrlLeft:  case android_keycode::kCtrlRight:  return NEUI_KEY_CONTROL;
+      case android_keycode::kAltLeft:   case android_keycode::kAltRight:   return NEUI_KEY_ALT;
+      case android_keycode::kMetaLeft:  case android_keycode::kMetaRight:  return NEUI_KEY_COMMAND;
+      default:                                                             return 0;
+    }
+  }
+
   // ---- NEUI_KMOD_* state after a modifier key changed ------------------------
 
   // The NEUI_KMOD_* bit a modifier KEY sets. KMOD_CTRL is the platform's PRIMARY
@@ -135,5 +165,64 @@ namespace neui_detail
   {
     const uint32_t bit = kmod_bit_for_modifier_key(neui_key, mac);
     return down ? (kmod | bit) : (kmod & ~bit);
+  }
+
+  // ---- NEUI_KMOD_* from an Android meta state --------------------------------
+
+  // KeyEvent / MotionEvent meta state -> NEUI_KMOD_*. Android has no primary-
+  // modifier swap: Control is the primary modifier (NEUI_KMOD_CTRL) and the Meta
+  // key (Windows / Search) the secondary one (NEUI_KMOD_META), as on Windows and
+  // Linux. Shift, Alt and Ctrl count with either spelling (generic bit or a side
+  // bit); SYM, FUNCTION and the lock states are ignored.
+  inline uint32_t kmod_from_android_meta(uint32_t meta_state)
+  {
+    uint32_t m = 0;
+    if (meta_state & android_input::kAnyShift) m |= NEUI_KMOD_SHIFT;
+    if (meta_state & android_input::kAnyCtrl)  m |= NEUI_KMOD_CTRL;
+    if (meta_state & android_input::kAnyAlt)   m |= NEUI_KMOD_ALT;
+    if (meta_state & android_input::kAnyMeta)  m |= NEUI_KMOD_META;
+    return m;
+  }
+
+  // The NEUI_KMOD_* state a key down / key up of `akeycode` leaves behind, from
+  // the meta state that event carries - the contract at the top wants the state
+  // AFTER the change.
+  //
+  // ASSUMPTION, NOT YET CONFIRMED ON A DEVICE: Android builds a key event's meta
+  // state with the key's own change already applied (the DOWN of Shift Left has
+  // AMETA_SHIFT_ON | AMETA_SHIFT_LEFT_ON, its UP no longer has them). The NDK says
+  // only "the meta key state". This function does NOT depend on it: the change of
+  // the key itself is applied on top (as kmod_after_modifier_key does for X11,
+  // whose state is from BEFORE the event), which is idempotent, so both readings
+  // give the same answer. One refinement over the X11 path: a side bit of the
+  // OTHER key of the same kind keeps the modifier held when this side is
+  // released - Shift Left up with Shift Right still down stays NEUI_KMOD_SHIFT.
+  // A key code that is not a modifier is no change at all.
+  //
+  // The caller must still drop the typematic repeat of a held modifier (a key
+  // event whose repeat count is above 0): the contract is one KEYDOWN per press.
+  inline uint32_t android_kmod_after_modifier_key(uint32_t meta_state, int32_t akeycode,
+                                                  bool down)
+  {
+    const uint32_t kmod = kmod_from_android_meta(meta_state);
+    const uint32_t key  = android_keycode_to_modifier_key(akeycode);
+    if (!key) return kmod;
+
+    uint32_t other_side = 0;   // the side bit of the opposite key of this kind
+    switch (akeycode) {
+      case android_keycode::kShiftLeft:  other_side = android_input::kMetaShiftRight; break;
+      case android_keycode::kShiftRight: other_side = android_input::kMetaShiftLeft;  break;
+      case android_keycode::kCtrlLeft:   other_side = android_input::kMetaCtrlRight;  break;
+      case android_keycode::kCtrlRight:  other_side = android_input::kMetaCtrlLeft;   break;
+      case android_keycode::kAltLeft:    other_side = android_input::kMetaAltRight;   break;
+      case android_keycode::kAltRight:   other_side = android_input::kMetaAltLeft;    break;
+      case android_keycode::kMetaLeft:   other_side = android_input::kMetaMetaRight;  break;
+      case android_keycode::kMetaRight:  other_side = android_input::kMetaMetaLeft;   break;
+      default: break;
+    }
+    const uint32_t after = kmod_after_modifier_key(kmod, key, down, /*mac=*/false);
+    if (!down && (meta_state & other_side))
+      return after | kmod_bit_for_modifier_key(key, /*mac=*/false);
+    return after;
   }
 }
