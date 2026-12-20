@@ -456,17 +456,28 @@ public final class InputHarness extends Instrumentation {
     touch(MotionEvent.ACTION_DOWN, c[0], c[1], t, t);
     SystemClock.sleep(900);
     touch(MotionEvent.ACTION_UP, c[0], c[1], t, SystemClock.uptimeMillis());
-    List<String> ev = waitEvents("EV RUP knob", 3000);
+    // The long press is a right click: RBUTTON_DOWN opens the knob's reset
+    // menu at the press point (a blocking popup_menu, Stage 4); its RBUTTON_UP
+    // follows once the menu has closed. The menu's one row, "Reset to
+    // default", resets the knob to 0.5.
+    List<String> ev = waitEvents("EV RDOWN knob", 3000);
+    SystemClock.sleep(400);
+    check(count(events(), "EV RUP knob") == 0, "long press: the reset menu is up (the RBUTTON_DOWN handler blocks)");
+    float[] row = { c[0] + 40 * density, c[1] + 15 * density };
+    tapAt(row);
+    waitEvents("EV RUP knob", 3000);
     SystemClock.sleep(200);
     ev = events();
     check(order(ev, "EV DOWN knob", "GESTURE begin knob", "EV UP knob", "GESTURE end knob",
-                "EV RDOWN knob", "EV RUP knob"),
-          "long press on the knob: the left press ends (UP, GESTURE_END), then RBUTTON DOWN / UP");
+                "EV RDOWN knob", "VALUE knob", "EV RUP knob"),
+          "long press on the knob: the left press ends (UP, GESTURE_END), then RBUTTON DOWN, the menu's pick, UP");
     String rdown = find(ev, "EV RDOWN knob");
     check(rdown != null && (ints(rdown, 5)[0] & 2) != 0, "long press: RBUTTON_DOWN carries RBUTTON");
     check(count(ev, "EV CLICK") == 0, "long press: no CLICK on release");
-    check(shell("logcat -d -s neui:I").contains("is Stage 4"),
-          "long press: the knob's reset menu was asked for and refused until Stage 4");
+    String reset = lastOf(ev, "VALUE knob");
+    check(reset != null && reset.endsWith(" 0.500"),
+          "long press: the knob's reset menu resets it to its default (" + reset + ")");
+    check(count(ev, "EV DOWN") == 1, "long press: the menu's tap reaches no widget under it");
   }
 
   private void sectionSwipe() throws Exception {
@@ -557,6 +568,9 @@ public final class InputHarness extends Instrumentation {
     ev = waitEvents("EV RUP knob", 3000);
     String r = find(ev, "EV RDOWN knob");
     check(r != null && (ints(r, 5)[0] & 2) != 0, "mouse right click: RBUTTON_DOWN with RBUTTON");
+    // The right click opened the knob's reset menu (Stage 4): Esc closes it.
+    key(KeyEvent.KEYCODE_ESCAPE, 0);
+    SystemClock.sleep(300);
     // Ctrl held: the buttonmap carries CONTROL. (After a pause: a second left
     // press within 400 ms at the same spot would be a double click.)
     SystemClock.sleep(500);

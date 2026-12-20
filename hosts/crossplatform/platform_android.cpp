@@ -47,10 +47,23 @@
 // KEYDOWN, KEYCHAR. The decisions that need no Session live in
 // hosts/shared/android/input_android.h and are Tier-1 tested.
 //
-// Not yet: DIALOG windows, modal show, popup_menu and message boxes (Stage 4 -
-// a blocking call fails at once rather than hang), the soft keyboard, IME and
-// the clipboard (Stage 5), partial repaint (Stage 6), file dialogs and drag and
-// drop (Stage 7); each stub below names its stage.
+// Blocking UI (Stage 4). A DIALOG frame is an android.app.Dialog window with a
+// NeuiSurfaceView and a NeuiSurfaceTarget (so a HardwareRenderer) of its own
+// (org.neui.NeuiDialogs); its records carry its own frame id, and the Java
+// window is made again on whichever Activity instance is current, so the
+// frame outlives it as the APPWINDOW outlives its Activity. Modal show,
+// popup_menu and message_box block in platform_run_modal_until - this loop,
+// nested on the same stack, with another exit condition; the owner of a modal
+// dialog or message box drops its input records (frame_blocked) on top of
+// the window manager's own modality. popup_menu and popup_tree_menu are the
+// shared tree popup, painted into the frame, with its input routed here
+// (touch, mouse, keys). A message box is an AlertDialog; its result comes back
+// as a record. Back closes an open popup / menu / combo list, else the topmost
+// modal DIALOG, else the frame (handle_back).
+//
+// Not yet: the soft keyboard, IME and the clipboard (Stage 5), partial repaint
+// (Stage 6), file dialogs and drag and drop (Stage 7); each stub below names
+// its stage.
 
 #include "host.h"
 #include "platform.h"
@@ -82,6 +95,7 @@
 #include "../shared/metrics.h"
 #include "../shared/resource_provider.h"
 #include "../shared/touch_gesture.h"
+#include "../shared/android/dialog_android.h"
 #include "../shared/android/input_android.h"
 #include "../shared/android/keys_android.h"
 #include "../shared/android/theme_provider_android.h"
@@ -114,6 +128,16 @@ namespace
   jmethodID m_anim_scale = nullptr;     // animatorScaleNow()F
   jmethodID m_pointer_icon = nullptr;   // setPointerIcon(I)V
 
+  // org.neui.NeuiDialogs (Stage 4): DIALOG windows and message boxes.
+  jclass    g_dialogs = nullptr;
+  jmethodID m_open_dialog   = nullptr;  // openDialog(IIIZLjava/lang/String;)Lorg/neui/NeuiSurfaceTarget;
+  jmethodID m_close_dialog  = nullptr;  // closeDialog(Lorg/neui/NeuiSurfaceTarget;)V
+  jmethodID m_show_dialog   = nullptr;  // showDialog(Lorg/neui/NeuiSurfaceTarget;Z)V
+  jmethodID m_dialog_title  = nullptr;  // setDialogTitle(Lorg/neui/NeuiSurfaceTarget;Ljava/lang/String;)V
+  jmethodID m_message_box   = nullptr;  // messageBox(ILjava/lang/String;Ljava/lang/String;[I[Ljava/lang/String;IZII)Z
+  jmethodID m_dismiss_box   = nullptr;  // dismissMessageBox(I)V
+  jmethodID m_cancel_box    = nullptr;  // cancelMessageBox(I)V
+
   // The APK's assets (NeuiActivity hands its AssetManager to nativeStart; the
   // global ref keeps the Java object - and so the native one - alive).
   jobject        g_asset_ref = nullptr;
@@ -142,6 +166,7 @@ namespace
   enum : int {
     EV_SURFACE = 1, EV_SURFACE_LOST = 2, EV_PAUSE = 3, EV_RESUME = 4, EV_DESTROY = 5,
     EV_FOCUS = 6, EV_CONFIG = 7, EV_INSETS = 8, EV_BACK = 9, EV_STOP = 10, EV_START = 11,
+    EV_MSGBOX = 12,
     EV_TOUCH = 20, EV_MOUSE = 21, EV_HOVER = 22, EV_SCROLL = 23, EV_KEY = 24,
   };
   // a..d: the float payload (px, scale factors); i: the int payload of an
@@ -215,6 +240,12 @@ namespace
     Session*  session      = nullptr;
     uint32_t  widget_index = 0;
     bool      counted      = false;    // contributes to g_appwindow_count
+    bool      is_dialog    = false;    // a DIALOG: a window of its own (NeuiDialogs), no insets
+    // Message boxes owned by this frame that are waiting for an answer
+    // (platform_message_box); with a modal DIALOG owned by it, what blocks
+    // the frame's input (frame_blocked).
+    int       boxes_open   = 0;
+    bool      os_focused   = false;    // this frame's window has the focus
     jobject   target       = nullptr;  // NeuiSurfaceTarget (global ref), null = surfaceless
     bool      has_surface  = false;
     float     density      = 1.0f;     // physical px per logical px (dp)
@@ -271,7 +302,19 @@ namespace
   int      g_next_frame_id   = 1;
   int      g_appwindow_count = 0;
   bool     g_quit            = false;
-  bool     g_in_paint        = false;
+  bool     g_in_paint        = false;   // a frame is being painted (painting() not empty)
+  // The frames whose paint is in progress, innermost last: a paint handler
+  // that enters a blocking call (a modal show, popup_menu, message_box) runs
+  // the nested loop, which must not paint those frames again mid-recording.
+  std::vector<int>& painting()
+  {
+    static auto* v = new std::vector<int>();
+    return *v;
+  }
+  // EV_DESTROY was handled: the last Activity instance finished, nothing can
+  // be shown or answered any more; every nested loop ends (main() is about
+  // to return).
+  bool     g_ending          = false;
   int      g_loop_depth      = 0;
   // The Activity is stopped (not visible): client timers wait, as they do
   // for a suspended iOS app and a hidden browser tab, and fire once (late) on
@@ -280,6 +323,24 @@ namespace
   bool     g_reduced_motion  = false;   // ANIMATOR_DURATION_SCALE == 0
   float    g_font_scale      = 1.0f;
   int      g_insets_px[4]    = { 0, 0, 0, 0 };   // l, t, r, b (EV_INSETS)
+
+  // DIALOG frames in the order their windows were made (Back closes the
+  // topmost modal one). Immortal, as frames().
+  std::vector<int>& dialog_order()
+  {
+    static auto* v = new std::vector<int>();
+    return *v;
+  }
+
+  // Message boxes waiting for their EV_MSGBOX record, by token. Each entry
+  // lives on the stack of the platform_message_box call that waits for it.
+  struct PendingBox { bool waiting = true; int result = 0; Session* session = nullptr; };
+  std::unordered_map<int, PendingBox*>& pending_boxes()
+  {
+    static auto* m = new std::unordered_map<int, PendingBox*>();
+    return *m;
+  }
+  int      g_next_box_token  = 1;
 
   ALooper* g_looper       = nullptr;
   bool     g_vsync_posted = false;   // a frame callback is pending
@@ -359,7 +420,9 @@ namespace
 
   bool paint_pending(const AndroidFrame* f)
   {
-    return f->needs_paint && f->has_surface;
+    if (!f->needs_paint || !f->has_surface) return false;
+    for (int id : painting()) if (id == f->id) return false;   // being painted, further out
+    return true;
   }
 
   bool any_paint_pending()
@@ -382,9 +445,11 @@ namespace
     neui_hwui_backend::set_vsync_time(g_vsync_ns);
     const int id = f->id;
     neui_render_ctx_t ctx = wd->render_ctx;
+    painting().push_back(id);
     g_in_paint = true;
     f->session->paint_frame(ctx, f->widget_index, nullptr);
-    g_in_paint = false;
+    painting().pop_back();
+    g_in_paint = !painting().empty();
     // A paint callback reaches client code, which may have closed the frame
     // (its render context is then gone too).
     if (!(f = find_frame(id))) return;
@@ -620,15 +685,24 @@ namespace
   // area moves: a RESIZE when the height below the top inset changed, and
   // METRICS_CHANGED either way (rotation moves the cutout from the top to a
   // side, the navigation bar from the bottom to a side).
+  // The Activity's frame lies under the bars; a DIALOG's window is a floating
+  // window inside them (NeuiDialogs.availablePx), so it has none.
+  void insets_at(const AndroidFrame* f, float density, int& l, int& t, int& r, int& b)
+  {
+    if (f->is_dialog) { l = t = r = b = 0; return; }
+    l = neui_detail::android_px_to_dp_cover(g_insets_px[0], density);
+    t = neui_detail::android_px_to_dp_cover(g_insets_px[1], density);
+    r = neui_detail::android_px_to_dp_cover(g_insets_px[2], density);
+    b = neui_detail::android_px_to_dp_cover(g_insets_px[3], density);
+  }
+
   void apply_insets(AndroidFrame* f)
   {
     Session* s = f->session;
     auto* wd = s ? s->get_widget(f->widget_index) : nullptr;
-    if (!wd || !f->target) return;
-    const int l = neui_detail::android_px_to_dp_cover(g_insets_px[0], f->density);
-    const int t = neui_detail::android_px_to_dp_cover(g_insets_px[1], f->density);
-    const int r = neui_detail::android_px_to_dp_cover(g_insets_px[2], f->density);
-    const int b = neui_detail::android_px_to_dp_cover(g_insets_px[3], f->density);
+    if (!wd || !f->target || f->is_dialog) return;
+    int l = 0, t = 0, r = 0, b = 0;
+    insets_at(f, f->density, l, t, r, b);
     if (l == f->ins_l && t == f->ins_t && r == f->ins_r && b == f->ins_b) return;
     const int old_top = s->frame_top_inset(f->widget_index);
     f->ins_l = l; f->ins_t = t; f->ins_r = r; f->ins_b = b;
@@ -670,10 +744,7 @@ namespace
     s->resize_render_ctx(f->widget_index, pw, ph);
     // The insets in dp depend on the density; their own RESIZE is folded into
     // the one below when the size changes too.
-    f->ins_l = neui_detail::android_px_to_dp_cover(g_insets_px[0], density);
-    f->ins_t = neui_detail::android_px_to_dp_cover(g_insets_px[1], density);
-    f->ins_r = neui_detail::android_px_to_dp_cover(g_insets_px[2], density);
-    f->ins_b = neui_detail::android_px_to_dp_cover(g_insets_px[3], density);
+    insets_at(f, density, f->ins_l, f->ins_t, f->ins_r, f->ins_b);
     const int wlog = static_cast<int>(std::lround(static_cast<double>(pw) / density));
     const int hlog = static_cast<int>(std::lround(static_cast<double>(ph) / density));
     if (wd->width != wlog || wd->height != hlog) {
@@ -691,21 +762,83 @@ namespace
 
   // ---- Teardown --------------------------------------------------------------------
 
+  // The frame's renderer is destroyed already (teardown_window releases the
+  // render context first); a DIALOG's window is asked to go after that, so
+  // its Surface never outlives the renderer bound to it unannounced.
   void release_target(AndroidFrame* f)
   {
     if (!f->target) return;
     if (JNIEnv* e = env()) {
       e->CallStaticVoidMethod(g_bridge, m_detach, f->target);
       jni_failed(e);
+      if (f->is_dialog && g_dialogs) {
+        e->CallStaticVoidMethod(g_dialogs, m_close_dialog, f->target);
+        jni_failed(e);
+      }
       e->DeleteGlobalRef(f->target);
     }
     f->target = nullptr;
     f->has_surface = false;
   }
 
+  // The topmost DIALOG of `s` whose modal show is still blocking, or null.
+  AndroidFrame* top_modal_dialog(Session* s)
+  {
+    auto& order = dialog_order();
+    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+      AndroidFrame* f = find_frame(*it);
+      if (!f || f->session != s) continue;
+      auto* fw = dynamic_cast<FrameWidget*>(s->get_widget(f->widget_index));
+      if (fw && fw->modal_pump_active()) return f;
+    }
+    return nullptr;
+  }
+
+  // Whether `f`'s input is blocked: a message box it owns is waiting, or a
+  // DIALOG it owns is in its modal show. Worked out from that state each time
+  // rather than kept as a flag the enable / disable calls set, so the
+  // overlapping cases come out right (a modal dialog and a message box on the
+  // same owner, closed in either order; a dialog whose owner went first).
+  bool frame_blocked(const AndroidFrame* f)
+  {
+    if (f->boxes_open > 0) return true;
+    Session* s = f->session;
+    if (!s) return false;
+    for (int id : dialog_order()) {
+      const AndroidFrame* g = find_frame(id);
+      if (!g || g->session != s) continue;
+      auto* fw = dynamic_cast<FrameWidget*>(s->get_widget(g->widget_index));
+      if (fw && fw->modal_pump_active() && fw->owner_index == f->widget_index) return true;
+    }
+    return false;
+  }
+
+  // The teardown every close path shares (a close request, widget destroy, the
+  // Activity finishing). A DIALOG first ends its modal show through
+  // Session::end_modal - the pump unwinds and the focus the dialog took goes
+  // back - and gives a modal owner its input back, as on Linux and the web.
+  // end_modal dispatches focus events into client code, which may tear this
+  // very frame down: it is looked up again by id after that.
   void teardown_window(AndroidFrame* f, WidgetData* wd)
   {
     Session* s = f->session;
+    // Every DIALOG ends its modal show here - also one whose owner is gone
+    // already (a close request on it would otherwise leave its show blocked);
+    // only giving the owner its input back needs the owner.
+    if (f->is_dialog && s && wd && wd->is_dialog()) {
+      const uint32_t idx       = wd->index;
+      const uint32_t owner_idx = wd->owner_index;
+      const bool modal = !wd->attrs || wd->attrs->get_int(NEUI_ATTR_MODAL, 1) != 0;
+      if (dynamic_cast<FrameWidget*>(wd)) {
+        const int id = f->id;
+        s->end_modal(idx);
+        if (!(f = find_frame(id))) return;
+        wd = s->get_widget(idx);
+      }
+      void* owner_native = owner_idx != 0 && s->_widgets.exists(owner_idx)
+                             ? s->_widgets[owner_idx].native_handle : nullptr;
+      if (modal && owner_native) platform_set_window_enabled(owner_native, true);
+    }
     auto* backend = platform_get_backend();
     if (wd && wd->render_ctx && backend) {
       if (s) s->_asset_manager.release_context(wd->render_ctx, backend);
@@ -715,6 +848,11 @@ namespace
     if (wd) wd->native_handle = nullptr;
     release_target(f);
     const bool was_app = f->counted;
+    if (f->is_dialog) {
+      auto& order = dialog_order();
+      for (auto it = order.begin(); it != order.end(); ++it)
+        if (*it == f->id) { order.erase(it); break; }
+    }
     frames().erase(f->id);
     delete f;
     if (was_app && g_appwindow_count > 0 && --g_appwindow_count <= 0)
@@ -738,10 +876,15 @@ namespace
     teardown_window(f, s ? s->get_widget(f->widget_index) : nullptr);
   }
 
+  // Dialogs first, newest first (as their owners would take them along), then
+  // the rest.
   void close_all_frames()
   {
     std::vector<int> ids;
-    for (auto& kv : frames()) ids.push_back(kv.first);
+    const auto& order = dialog_order();
+    for (auto it = order.rbegin(); it != order.rend(); ++it) ids.push_back(*it);
+    for (auto& kv : frames())
+      if (!kv.second->is_dialog) ids.push_back(kv.first);
     for (int id : ids)
       if (AndroidFrame* f = find_frame(id)) handle_close(f, /*gone*/true);
   }
@@ -1246,6 +1389,20 @@ namespace
         perform_touch(f, stale);
         return (f = find_frame(id)) != nullptr;
       };
+      // The tree popup (popup_menu, popup_tree_menu): a touch picks the row
+      // it goes down on, opens a submenu, or - outside every column -
+      // dismisses the menu; the rest of the stream is the popup's. A popup
+      // on another frame is dismissed and the touch goes on here (tp_claim).
+      // A touch has no release path that would drain the popup's swallowed-
+      // release flag, so it is taken at once.
+      if (s->_tree_popup_active) {
+        if (!end_stale()) return;
+        s->tree_popup_discard_pending_release();
+        const bool took = s->handle_tree_popup_click(f->widget_index, smp.x, smp.y);
+        s->tree_popup_take_release();
+        if (!(f = find_frame(id))) return;
+        if (took) { f->touch_overlay = true; return; }
+      }
       if (s->_popup_active) {
         if (!end_stale()) return;
         s->handle_popup_click(smp.x, smp.y);
@@ -1288,6 +1445,7 @@ namespace
     Session* s = f->session;
     if (s->_pressed_widget != 0 && (f->mouse_buttons & neui_detail::android_input::kButtonPrimary))
       bm |= NEUI_MK_LBUTTON;
+    if (s->_tree_popup_active && s->handle_tree_popup_hover(f->widget_index, lx, ly)) return;
     if (s->_popup_active) { s->handle_popup_hover(lx, ly); return; }
     if (s->_menu_open) {
       if (s->handle_menubar_hover(f->widget_index, lx, ly)) return;
@@ -1319,6 +1477,9 @@ namespace
     if (button == 0) {
       f->swallow_release = false;
       s->tree_popup_discard_pending_release();
+      // An open tree popup first (as on Linux): a pick, a submenu, or a
+      // dismissal; its release is swallowed (tree_popup_take_release).
+      if (s->_tree_popup_active && s->handle_tree_popup_click(f->widget_index, lx, ly)) return;
       if (s->_popup_active) { s->handle_popup_click(lx, ly); return; }
       if (s->handle_toast_click(f->widget_index, lx, ly)) return;
       if (s->handle_combo_click(lx, ly)) return;
@@ -1348,6 +1509,10 @@ namespace
       return;
     }
     if (button == 1) {
+      // A right press on an open tree popup goes to the menu rather than
+      // stacking a second one (Linux).
+      s->tree_popup_discard_pending_release();
+      if (s->_tree_popup_active && s->handle_tree_popup_click(f->widget_index, lx, ly)) return;
       if (s->_popup_active) { s->handle_popup_click(lx, ly); return; }
       if (s->_menu_open) { s->close_menubar_menu(); return; }
       const uint32_t hit = s->widget_at(lx, ly, f->widget_index);
@@ -1653,19 +1818,43 @@ namespace
 
   // ---- Back ---------------------------------------------------------------------------
 
-  // The system Back, for the frame the Activity shows. Stage 4 puts in front:
-  //   1. an open popup menu / tree popup / popup surface is dismissed;
-  //   2. else the top DIALOG is closed (its APP_QUIT veto applies);
-  // and only then the frame's own close request below. Until then an open
-  // in-frame menu or combo list is the one thing Back dismisses first.
+  // The system Back, delivered to a frame's window (the Activity's, or a
+  // DIALOG's). Session-wide, in the order android_back_action decides
+  // (hosts/shared/android/dialog_android.h): an open popup menu, menubar menu
+  // or combo list closes; else the topmost modal DIALOG gets a close request
+  // (its APP_QUIT veto applies; allowed, its window goes and its modal show
+  // returns); else the frame Back came to does - an allowed close of the last
+  // APPWINDOW ends run(), main() returns and the Activity finishes. A message
+  // box is an AlertDialog that takes Back itself once its window has the
+  // focus; a Back that reaches a neui window while one waits cancels it.
   void handle_back(AndroidFrame* f)
   {
+    using neui_detail::AndroidBackAction;
     Session* s = f->session;
-    if (s->_menu_open) { s->close_menubar_menu(); return; }
-    if (s->_open_combo != 0) { f->needs_paint = true; s->close_combo(); return; }
-    // A close request with the APP_QUIT veto: an allowed close of the last
-    // APPWINDOW ends run(), main() returns and the Activity finishes.
-    handle_close(f);
+    AndroidFrame* top = top_modal_dialog(s);
+    // The newest message box of this session still waiting for its answer.
+    int box = 0;
+    for (auto& kv : pending_boxes())
+      if (kv.second->session == s && kv.second->waiting && kv.first > box) box = kv.first;
+    switch (neui_detail::android_back_action(box != 0, s->_tree_popup_active, s->_popup_active,
+                                             s->_menu_open, s->_open_combo != 0, top != nullptr)) {
+      case AndroidBackAction::CancelMessageBox:
+        // Back reached a neui window while a box waits (its window not focused
+        // yet, or no Activity to show it on): the box is cancelled as if Back
+        // had reached it - its answer arrives as its EV_MSGBOX record.
+        if (JNIEnv* e = env()) {
+          e->CallStaticVoidMethod(g_dialogs, m_cancel_box, static_cast<jint>(box));
+          jni_failed(e);
+        }
+        return;
+      case AndroidBackAction::ClosePopupMenu:    s->close_tree_popup();                   return;
+      case AndroidBackAction::CloseOverlayPopup: s->handle_popup_key(NEUI_KEY_ESCAPE);
+                                                 s->invalidate_popup_frame();             return;
+      case AndroidBackAction::CloseMenubarMenu:  s->close_menubar_menu();                 return;
+      case AndroidBackAction::CloseCombo:        f->needs_paint = true; s->close_combo(); return;
+      case AndroidBackAction::CloseTopDialog:    handle_close(top);                       return;
+      case AndroidBackAction::CloseFrame:        handle_close(f);                         return;
+    }
   }
 
   // ---- Configuration ---------------------------------------------------------------
@@ -1731,9 +1920,56 @@ namespace
       if (AndroidFrame* f = find_frame(id)) fn(f);
   }
 
-  void drain_queue()
+  // One focus change of a frame's window. The session counts as focused while
+  // any of its frames' windows is: a DIALOG's window takes the focus from the
+  // Activity's, and the two records can come in either order.
+  void handle_focus(AndroidFrame* f, bool gained)
+  {
+    Session* s = f->session;
+    const int id = f->id;
+    f->os_focused = gained;
+    bool any = false;
+    for (auto& kv : frames())
+      if (kv.second->session == s && kv.second->os_focused) any = true;
+    s->_os_focused = any;
+    if (gained) {
+      s->frame_activated(f->widget_index);
+    } else {
+      // The window losing the focus takes its menus along, as an OS menu
+      // closes when its window deactivates (Home, the notification shade, a
+      // window of another app): a blocking popup_menu returns 0.
+      if (s->_tree_popup_active && s->_tree_popup_frame == f->widget_index) s->close_tree_popup();
+      s->close_menubar_menu();
+      if ((f = find_frame(id))) mouse_leave(f);
+    }
+    if ((f = find_frame(id))) f->needs_paint = true;
+  }
+
+  bool is_input_record(int type)
+  {
+    return type == EV_TOUCH || type == EV_MOUSE || type == EV_HOVER || type == EV_SCROLL ||
+           type == EV_KEY;
+  }
+
+  // `keep`: the flag of the nested loop draining (null at the top level).
+  // Draining stops after the record that clears it, so what follows is
+  // dispatched by the loop the client returns to, not inside a modal call
+  // that has already ended.
+  void drain_queue(const bool* keep = nullptr)
   {
     for (;;) {
+      if (keep && !*keep) {
+        // Records left behind are the outer loop's: make sure its next
+        // pollOnce does not sleep on them (the wake byte that announced them
+        // may have been read already).
+        bool left;
+        {
+          std::lock_guard<std::mutex> lock(queue_mutex());
+          left = !queue().empty();
+        }
+        if (left) wake();
+        return;
+      }
       Record r;
       {
         std::lock_guard<std::mutex> lock(queue_mutex());
@@ -1764,6 +2000,9 @@ namespace
           break;
         }
         case EV_DESTROY:
+          // Nothing can be shown or answered from here on: every nested loop
+          // ends (a message box returns 0), the frames close without a veto.
+          g_ending = true;
           close_all_frames();
           break;
         case EV_CONFIG:
@@ -1776,10 +2015,23 @@ namespace
           g_insets_px[3] = static_cast<int>(r.d);
           for_each_frame(apply_insets);
           break;
+        case EV_MSGBOX: {
+          // r.frame is the box's token; a box nobody waits for any more (the
+          // call gave up) is dropped.
+          auto it = pending_boxes().find(r.frame);
+          if (it != pending_boxes().end()) {
+            it->second->result  = static_cast<int>(r.a);
+            it->second->waiting = false;
+          }
+          break;
+        }
         default: {
           AndroidFrame* f = find_frame(r.frame);
           if (!f || !f->session) break;   // the frame is gone (or never was)
-          Session* s = f->session;
+          // A modal DIALOG or a message box blocks this frame: its input is
+          // dropped (focus, surface and Back records still pass - Back is
+          // routed session-wide).
+          if (is_input_record(r.type) && frame_blocked(f)) break;
           switch (r.type) {
             case EV_SURFACE:
               f->has_surface = true;
@@ -1791,15 +2043,7 @@ namespace
               f->has_surface = false;
               break;
             case EV_FOCUS:
-              if (r.a != 0.0f) {
-                s->_os_focused = true;
-                s->frame_activated(f->widget_index);
-              } else {
-                s->_os_focused = false;
-                s->close_menubar_menu();
-                if ((f = find_frame(r.frame))) mouse_leave(f);
-              }
-              if ((f = find_frame(r.frame))) f->needs_paint = true;
+              handle_focus(f, r.a != 0.0f);
               break;
             case EV_BACK:
               handle_back(f);
@@ -1819,20 +2063,26 @@ namespace
 
   // One turn of the loop: drain, then sleep until a record, a timer or - when
   // a frame is dirty - the next vsync, and paint if that came. cap_ms bounds
-  // the sleep (-1 = none).
-  void loop_turn(int cap_ms)
+  // the sleep (-1 = none). `keep`: a nested loop's flag; once it is cleared
+  // (by a record, a timer, a paint handler) the turn ends without sleeping
+  // again, so the modal call returns at once.
+  void loop_turn(int cap_ms, const bool* keep = nullptr)
   {
-    drain_queue();
-    if (g_quit) return;   // the last window closed: don't wait again
+    // A nested loop also ends with the session (g_ending): nothing it waits
+    // for can come any more.
+    auto over = [keep]() { return g_quit || (keep && (!*keep || g_ending)); };
+    drain_queue(keep);
+    if (over()) return;   // the last window closed / the modal ended: don't wait again
     service_timers();
+    if (over()) return;
     if (any_paint_pending()) request_vsync();
     if (!g_vsync_due) {
       int fd = 0, events = 0;
       void* data = nullptr;
       const int id = ALooper_pollOnce(wait_timeout_ms(cap_ms), &fd, &events, &data);
       if (id == IDENT_WAKE) drain_pipe();
-      drain_queue();
-      if (g_quit) return;
+      drain_queue(keep);
+      if (over()) return;
     }
     if (g_vsync_due) {
       g_vsync_due = false;
@@ -1901,10 +2151,17 @@ namespace
 
   // ---- Frame creation --------------------------------------------------------------
 
-  // Binds the Activity's surface. A second top-level frame, or one created
-  // after the Activity went away, has no surface: it exists (its widgets work)
-  // but is never painted, and it does not keep run() running.
-  void create_frame(Session* session, uint32_t widget_index, WidgetData& wd, bool is_appwindow)
+  enum FrameKind { FRAME_APPWINDOW, FRAME_PLUGWINDOW, FRAME_DIALOG };
+
+  // An APPWINDOW / PLUGWINDOW binds the Activity's surface. A second one, or
+  // one created after the Activity went away, has no surface: it exists (its
+  // widgets work) but is never painted, and it does not keep run() running.
+  // A DIALOG gets a window, a surface and a renderer of its own
+  // (NeuiDialogs.openDialog): its create size is the window's client size in
+  // dp, clamped to the display (EV_SURFACE brings the real one, as RESIZE when
+  // it differs). It dims and blocks the Activity only when its show is modal -
+  // NEUI_ATTR_MODAL (default 1) and an owner, as widget_show decides.
+  void create_frame(Session* session, uint32_t widget_index, WidgetData& wd, FrameKind kind)
   {
     platform_init();
     JNIEnv* e = env();
@@ -1912,24 +2169,44 @@ namespace
     f->id = g_next_frame_id++;
     f->session = session;
     f->widget_index = widget_index;
+    f->is_dialog = kind == FRAME_DIALOG;
     frames()[f->id] = f;
-    if (e && g_bridge) {
+    if (e && kind != FRAME_DIALOG && g_bridge) {
       jobject t = e->CallStaticObjectMethod(g_bridge, m_attach, static_cast<jint>(f->id));
       if (!jni_failed(e) && t) {
         f->target = e->NewGlobalRef(t);
         e->DeleteLocalRef(t);
       }
+    } else if (e && kind == FRAME_DIALOG && g_dialogs) {
+      const bool owned = wd.owner_index != 0 && session->_widgets.exists(wd.owner_index);
+      const bool modal = owned && (!wd.attrs || wd.attrs->get_int(NEUI_ATTR_MODAL, 1) != 0);
+      jstring title = neui_hwui_backend::new_jstring(e, wd.text.c_str());
+      if (jni_failed(e)) title = nullptr;
+      jobject t = e->CallStaticObjectMethod(g_dialogs, m_open_dialog, static_cast<jint>(f->id),
+                                            static_cast<jint>(wd.width > 0 ? wd.width : 1),
+                                            static_cast<jint>(wd.height > 0 ? wd.height : 1),
+                                            modal ? JNI_TRUE : JNI_FALSE, title);
+      if (!jni_failed(e) && t) {
+        f->target = e->NewGlobalRef(t);
+        e->DeleteLocalRef(t);
+        dialog_order().push_back(f->id);
+      }
+      if (title) e->DeleteLocalRef(title);
+    }
+    if (!f->target && kind == FRAME_DIALOG) {
+      // No window (the session is ending, or the glue refused): no native
+      // handle either, so widget_show does not block on a dialog nobody can
+      // see or close.
+      __android_log_print(ANDROID_LOG_WARN, k_tag, "dialog frame %d has no window", f->id);
+      frames().erase(f->id);
+      delete f;
+      return;
     }
     if (!f->target)
       __android_log_print(ANDROID_LOG_WARN, k_tag,
                           "frame %d has no surface (one top-level frame per Activity)", f->id);
     f->density = bridge_density();
-    if (f->target) {
-      f->ins_l = neui_detail::android_px_to_dp_cover(g_insets_px[0], f->density);
-      f->ins_t = neui_detail::android_px_to_dp_cover(g_insets_px[1], f->density);
-      f->ins_r = neui_detail::android_px_to_dp_cover(g_insets_px[2], f->density);
-      f->ins_b = neui_detail::android_px_to_dp_cover(g_insets_px[3], f->density);
-    }
+    if (f->target) insets_at(f, f->density, f->ins_l, f->ins_t, f->ins_r, f->ins_b);
     wd.native_handle = f;
     wd.dpi = dpi_for(f->density);
 
@@ -1944,9 +2221,27 @@ namespace
         neui_hwui_backend::set_scale(wd.render_ctx, f->density);
       }
     }
-    if (!wd.text.empty()) platform_set_window_title(f, wd.text.c_str());
+    if (!wd.text.empty() && kind != FRAME_DIALOG) platform_set_window_title(f, wd.text.c_str());
     f->needs_paint = true;
-    if (is_appwindow && f->target) { ++g_appwindow_count; f->counted = true; }
+    if (kind == FRAME_APPWINDOW && f->target) { ++g_appwindow_count; f->counted = true; }
+  }
+
+  // ---- Message boxes -------------------------------------------------------------
+
+  jobjectArray string_array(JNIEnv* e, const char* const* v, int n)
+  {
+    jclass sc = e->FindClass("java/lang/String");
+    if (jni_failed(e) || !sc) return nullptr;
+    jobjectArray a = e->NewObjectArray(n, sc, nullptr);
+    e->DeleteLocalRef(sc);
+    if (jni_failed(e) || !a) return nullptr;
+    for (int i = 0; i < n; ++i) {
+      jstring js = neui_hwui_backend::new_jstring(e, v[i] ? v[i] : "");
+      if (jni_failed(e) || !js) continue;
+      e->SetObjectArrayElement(a, i, js);
+      e->DeleteLocalRef(js);
+    }
+    return a;
   }
 
 } // namespace
@@ -1975,6 +2270,35 @@ namespace
       jni_failed(e);
       __android_log_print(ANDROID_LOG_ERROR, k_tag, "org.neui.NeuiBridge is missing a method");
       g_bridge = nullptr;
+      return false;
+    }
+    // NeuiDialogs: found here, on the UI thread inside System.loadLibrary,
+    // where the app's class loader is the one FindClass uses.
+    jclass dc = e->FindClass("org/neui/NeuiDialogs");
+    if (!dc) {
+      jni_failed(e);
+      __android_log_print(ANDROID_LOG_ERROR, k_tag, "org.neui.NeuiDialogs is missing");
+      g_bridge = nullptr;
+      return false;
+    }
+    g_dialogs = static_cast<jclass>(e->NewGlobalRef(dc));
+    e->DeleteLocalRef(dc);
+    m_open_dialog  = e->GetStaticMethodID(g_dialogs, "openDialog",
+                                          "(IIIZLjava/lang/String;)Lorg/neui/NeuiSurfaceTarget;");
+    m_close_dialog = e->GetStaticMethodID(g_dialogs, "closeDialog", "(Lorg/neui/NeuiSurfaceTarget;)V");
+    m_show_dialog  = e->GetStaticMethodID(g_dialogs, "showDialog", "(Lorg/neui/NeuiSurfaceTarget;Z)V");
+    m_dialog_title = e->GetStaticMethodID(g_dialogs, "setDialogTitle",
+                                          "(Lorg/neui/NeuiSurfaceTarget;Ljava/lang/String;)V");
+    m_message_box  = e->GetStaticMethodID(g_dialogs, "messageBox",
+                                          "(ILjava/lang/String;Ljava/lang/String;[I[Ljava/lang/String;IZII)Z");
+    m_dismiss_box  = e->GetStaticMethodID(g_dialogs, "dismissMessageBox", "(I)V");
+    m_cancel_box   = e->GetStaticMethodID(g_dialogs, "cancelMessageBox", "(I)V");
+    if (!m_open_dialog || !m_close_dialog || !m_show_dialog || !m_dialog_title || !m_message_box ||
+        !m_dismiss_box || !m_cancel_box) {
+      jni_failed(e);
+      __android_log_print(ANDROID_LOG_ERROR, k_tag, "org.neui.NeuiDialogs is missing a method");
+      g_bridge = nullptr;
+      g_dialogs = nullptr;
       return false;
     }
     std::lock_guard<std::mutex> lock(queue_mutex());
@@ -2062,21 +2386,26 @@ namespace
 
   void platform_create_appwindow(Session* session, uint32_t widget_index, WidgetData& wd)
   {
-    create_frame(session, widget_index, wd, /*is_appwindow*/true);
+    create_frame(session, widget_index, wd, FRAME_APPWINDOW);
   }
 
   // Standalone only (plans decision 5): a PLUGWINDOW takes the Activity's
   // surface like an APPWINDOW but does not keep run() running.
   void platform_create_plugwindow(Session* session, uint32_t widget_index, WidgetData& wd)
   {
-    create_frame(session, widget_index, wd, /*is_appwindow*/false);
+    create_frame(session, widget_index, wd, FRAME_PLUGWINDOW);
   }
 
-  // Stage 4 (an android.app.Dialog window with its own surface). Until then no
-  // window is made, so a modal show returns at once instead of blocking on a
-  // dialog nobody can see.
-  void platform_create_dialog(Session* /*session*/, uint32_t /*widget_index*/,
-                              WidgetData& /*wd*/, void* /*owner_native*/) {}
+  // An android.app.Dialog window with a surface and a renderer of its own
+  // (create_frame). The owner needs no native link: the window manager puts
+  // the newest window on top, and a modal show blocks the owner's input both
+  // in the window manager (a touch-modal, focused dialog window) and here
+  // (platform_set_window_enabled).
+  void platform_create_dialog(Session* session, uint32_t widget_index, WidgetData& wd,
+                              void* /*owner_native*/)
+  {
+    create_frame(session, widget_index, wd, FRAME_DIALOG);
+  }
 
   void platform_destroy_window(WidgetData& wd)
   {
@@ -2084,20 +2413,49 @@ namespace
     teardown_window(static_cast<AndroidFrame*>(wd.native_handle), &wd);
   }
 
-  void platform_show_window(void* native_handle)
+  // A DIALOG's window is shown / hidden (NeuiDialogs.showDialog); the
+  // Activity's surface is always there while the Activity is.
+  static void show_dialog_window(AndroidFrame* f, bool show)
   {
-    if (native_handle) static_cast<AndroidFrame*>(native_handle)->needs_paint = true;
+    if (!f || !f->is_dialog || !f->target || !g_dialogs) return;
+    if (JNIEnv* e = env()) {
+      e->CallStaticVoidMethod(g_dialogs, m_show_dialog, f->target, show ? JNI_TRUE : JNI_FALSE);
+      jni_failed(e);
+    }
   }
 
-  // The Activity's surface cannot be hidden from here; a hidden frame would
-  // need Stage 4's window management.
-  void platform_hide_window(void* /*native_handle*/) {}
+  void platform_show_window(void* native_handle)
+  {
+    if (!native_handle) return;
+    auto* f = static_cast<AndroidFrame*>(native_handle);
+    f->needs_paint = true;
+    show_dialog_window(f, true);
+  }
 
-  // Stage 4: a modal DIALOG blocks its owner's input (no DIALOG window yet).
-  void platform_set_window_enabled(void* /*native_handle*/, bool /*enabled*/) {}
+  void platform_hide_window(void* native_handle)
+  {
+    show_dialog_window(static_cast<AndroidFrame*>(native_handle), false);
+  }
+
+  // The owner of a modal DIALOG: its input records are dropped while the
+  // dialog's show runs (drain_queue, frame_blocked - worked out from the
+  // dialogs, not from this call). The window manager already routes touches
+  // and keys to the dialog's window; this also covers records queued before
+  // it opened. Being disabled ends what is in flight on the owner first
+  // (reset_input: a held press gets its UP and GESTURE_END, an armed long
+  // press is forgotten), since its release will not get through.
+  void platform_set_window_enabled(void* native_handle, bool enabled)
+  {
+    if (!native_handle || enabled) return;
+    reset_input(static_cast<AndroidFrame*>(native_handle));   // client code: nothing after it
+  }
+
+  // Focus follows the windows on Android: the newest one has it.
   void platform_activate_window(void* /*native_handle*/) {}
 
-  // The Activity's title (what the recents screen shows).
+  // The Activity's title (what the recents screen shows); a DIALOG's is its
+  // window's title (no title bar is drawn: what accessibility and the window
+  // manager see).
   void platform_set_window_title(void* native_handle, const char* text)
   {
     auto* f = static_cast<AndroidFrame*>(native_handle);
@@ -2106,7 +2464,11 @@ namespace
     if (!e || !g_bridge) return;
     jstring s = neui_hwui_backend::new_jstring(e, text ? text : "");
     if (jni_failed(e) || !s) return;
-    e->CallStaticVoidMethod(g_bridge, m_set_title, s);
+    if (f->is_dialog) {
+      if (g_dialogs) e->CallStaticVoidMethod(g_dialogs, m_dialog_title, f->target, s);
+    } else {
+      e->CallStaticVoidMethod(g_bridge, m_set_title, s);
+    }
     jni_failed(e);
     e->DeleteLocalRef(s);
   }
@@ -2179,22 +2541,24 @@ namespace
     return !g_quit;
   }
 
-  // The nested loop for a modal DIALOG, popup_menu and message boxes - all
-  // Stage 4. Until then it refuses: with no DIALOG window and no input routed
-  // to the popup overlay, a nested loop could only hang with nothing on
-  // screen to end it, so a KNOB's long-press "Reset to default" menu comes
-  // back at once with nothing picked. (DIALOG creates no window, so modal
-  // show never gets here.)
+  // The nested loop of a modal DIALOG's show and popup_menu: the same loop as
+  // run(), on the same stack, until the flag is cleared (a record, a timer or
+  // a paint handler did) or the last APPWINDOW closed. It sleeps like run()
+  // does - no polling: a flag cleared without a record behind it
+  // (close_tree_popup from a timer) wakes it through platform_wake_event_pump.
   bool platform_run_modal_until(bool* keep_running)
   {
-    if (keep_running && *keep_running)
-      __android_log_print(ANDROID_LOG_INFO, k_tag,
-                          "blocking UI (popup menu, modal dialog) is Stage 4: not shown");
+    platform_init();
+    ++g_loop_depth;
+    while (keep_running && *keep_running && !g_quit && !g_ending) loop_turn(-1, keep_running);
+    --g_loop_depth;
+    // The loop it returns to may have records waiting that this one left.
+    wake();
     return !g_quit;
   }
 
-  // The nested loops re-test their flag at least every 16 ms; the byte makes
-  // the current sleep end now.
+  // The byte makes the current sleep end now, so a nested loop re-tests its
+  // flag.
   void platform_wake_event_pump() { wake(); }
 
   // DAW embedding is deferred on Android (plans "Owner decisions"): no foreign
@@ -2315,8 +2679,9 @@ namespace
 
   // NEUI_ATTR_UI_SCALE is deferred (plans "Deferred").
   bool platform_supports_ui_scale() { return false; }
-  // popup_tree_menu: Stage 4 (it blocks in the nested loop).
-  bool platform_supports_tree_popup() { return false; }
+  // The tree popup's input is routed here (touch, mouse, keys), so
+  // popup_menu is the shared tree popup and popup_tree_menu works.
+  bool platform_supports_tree_popup() { return true; }
 
   // Popup surfaces wait for the portable in-frame backing (plans decision 5).
   bool platform_supports_popup_surface() { return false; }
@@ -2398,9 +2763,80 @@ namespace
 
   uint64_t platform_now_ms() { return now_ms(); }
 
-  // Stage 4 (AlertDialog, blocking). 0 = failure per the contract.
-  int platform_message_box(void* /*native_handle*/, const char* /*text*/,
-                           const char* /*caption*/, uint32_t /*flags*/)        { return 0; }
+  // An AlertDialog (NeuiDialogs.messageBox), blocking: the nested loop runs
+  // until its EV_MSGBOX record arrives. The buttons are the Win32 set mapped
+  // by meaning (dialog_android.h, android_msgbox); Back returns the box's
+  // cancel result. The owner frame's input is dropped meanwhile, as on Linux.
+  // 0 = failure per the contract, and what a box returns when the app quits
+  // under it (the box is taken down then).
+  int platform_message_box(void* native_handle, const char* text, const char* caption,
+                           uint32_t flags)
+  {
+    auto* f = static_cast<AndroidFrame*>(native_handle);
+    // The session is ending (asked from an APP_QUIT handler as the last
+    // Activity finishes): no window can show it, nobody can answer.
+    if (!f || !g_dialogs || g_ending) return 0;
+    JNIEnv* e = env();
+    if (!e) return 0;
+    // What is in flight on the owner ends first: its release will not get
+    // through while the box is up. Client code - the owner is looked up again.
+    const int owner_id = f->id;
+    reset_input(f);
+    if (!(f = find_frame(owner_id))) return 0;
+    const auto m = neui_detail::android_msgbox(flags);
+    const int token = g_next_box_token++;
+    jintArray ids = e->NewIntArray(3);
+    if (jni_failed(e) || !ids) return 0;
+    const jint idv[3] = { m.id[0], m.id[1], m.id[2] };
+    e->SetIntArrayRegion(ids, 0, 3, idv);
+    jobjectArray labels = string_array(e, m.label, 3);
+    jstring jcap = neui_hwui_backend::new_jstring(e, caption ? caption : "");
+    if (jni_failed(e)) jcap = nullptr;
+    jstring jtext = neui_hwui_backend::new_jstring(e, text ? text : "");
+    if (jni_failed(e)) jtext = nullptr;
+    PendingBox box;
+    box.session = f->session;
+    pending_boxes()[token] = &box;
+    bool shown = false;
+    if (labels) {
+      // False: the Java side refuses too (the session is ending there).
+      const jboolean ok = e->CallStaticBooleanMethod(g_dialogs, m_message_box, static_cast<jint>(token),
+                                                     jcap, jtext, ids, labels,
+                                                     static_cast<jint>(m.back_result),
+                                                     m.cancel_on_outside ? JNI_TRUE : JNI_FALSE,
+                                                     static_cast<jint>(m.default_slot),
+                                                     static_cast<jint>(m.icon));
+      shown = !jni_failed(e) && ok == JNI_TRUE;
+    }
+    if (jtext) e->DeleteLocalRef(jtext);
+    if (jcap) e->DeleteLocalRef(jcap);
+    if (labels) e->DeleteLocalRef(labels);
+    e->DeleteLocalRef(ids);
+    if (!shown) {
+      pending_boxes().erase(token);
+      return 0;
+    }
+    // The owner's input is blocked while the box waits (frame_blocked); by id
+    // afterwards: a handler running in the loop may close it.
+    ++f->boxes_open;
+    ++g_loop_depth;
+    while (box.waiting && !g_quit && !g_ending) loop_turn(-1, &box.waiting);
+    --g_loop_depth;
+    pending_boxes().erase(token);
+    wake();   // records this loop left are the outer loop's
+    if (box.waiting) {
+      // Nobody answered (the app is quitting, or the last Activity finished):
+      // the box goes, no result.
+      if (JNIEnv* e2 = env()) {
+        e2->CallStaticVoidMethod(g_dialogs, m_dismiss_box, static_cast<jint>(token));
+        jni_failed(e2);
+      }
+      box.result = 0;
+    }
+    if (AndroidFrame* g = find_frame(owner_id))
+      if (g->boxes_open > 0) --g->boxes_open;
+    return box.result;
+  }
 
   // Stage 7 (the Storage Access Framework). -1 (not 0) so the client can tell
   // this apart from a cancel.

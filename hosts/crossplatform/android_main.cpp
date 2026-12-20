@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "../../backends/hwui/hwui_backend.h"
+#include "../shared/android/dialog_android.h"
 #include "../shared/android/input_android.h"
 
 // The client's main, called on the neui thread.
@@ -100,6 +101,18 @@ namespace
     return neui_detail::android_key_wanted(static_cast<uint32_t>(meta), keycode,
                                            static_cast<uint32_t>(unicode)) ? JNI_TRUE : JNI_FALSE;
   }
+
+  // UI thread, when a DIALOG's window is sized: a pure function, no neui state.
+  jintArray JNICALL native_dialog_size(JNIEnv* env, jclass, jint w_dp, jint h_dp, jfloat density,
+                                       jint avail_w, jint avail_h)
+  {
+    const auto r = neui_detail::android_dialog_size(w_dp, h_dp, density, avail_w, avail_h);
+    jintArray out = env->NewIntArray(2);
+    if (!out) return nullptr;
+    const jint v[2] = { r.w_px, r.h_px };
+    env->SetIntArrayRegion(out, 0, 2, v);
+    return out;
+  }
 }
 
 // Runs on the UI thread, inside System.loadLibrary: the one place where the
@@ -118,6 +131,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*)
     { "nativePost",      "(IIFFFF)V",           reinterpret_cast<void*>(native_post) },
     { "nativePostInput", "(IIIIIIIIJFFFF)V",    reinterpret_cast<void*>(native_post_input) },
     { "nativeKeyWanted", "(III)Z",              reinterpret_cast<void*>(native_key_wanted) },
+    { "nativeDialogSize", "(IIFII)[I",          reinterpret_cast<void*>(native_dialog_size) },
   };
   if (env->RegisterNatives(bridge, methods, sizeof methods / sizeof methods[0]) != JNI_OK)
     return JNI_ERR;

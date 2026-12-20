@@ -11,8 +11,9 @@ import android.view.Surface;
  * One frame's drawing surface: the Surface the UI thread hands over, and the
  * HardwareRenderer + RenderNode the neui thread draws it with.
  *
- * It belongs to the frame, not to a view: NeuiBridge keeps it, and every
- * NeuiSurfaceView (one per Activity instance) reports into it. An Activity
+ * It belongs to the frame, not to a view: NeuiBridge keeps the APPWINDOW's,
+ * NeuiDialogs a DIALOG's (each DIALOG has its own, so its own renderer), and
+ * every NeuiSurfaceView (one per Activity instance) reports into it. An Activity
  * recreated by the system, or a new instance started while the old one is
  * still finishing, hands its new Surface to the same target, and the frame
  * simply goes on drawing there. Callbacks from an older view's Surface are
@@ -52,6 +53,10 @@ public final class NeuiSurfaceTarget {
 
   /** Set from the intent extra NEUI_ANDROID_RENDER=software before the first frame. */
   static volatile boolean forceSoftware;
+
+  /** HardwareRenderers alive in the process (the device tests read it, Stage 4). */
+  static final java.util.concurrent.atomic.AtomicInteger liveRenderers =
+      new java.util.concurrent.atomic.AtomicInteger();
 
   // HWUI reporting a lost surface this many frames in a row, while the
   // Surface itself says it is valid, is taken as a GPU path that does not work.
@@ -180,6 +185,7 @@ public final class NeuiSurfaceTarget {
         try {
           if (renderer == null) {
             renderer = new HardwareRenderer();
+            liveRenderers.incrementAndGet();
             renderer.setContentRoot(root);
             rebind = true;
           }
@@ -228,7 +234,10 @@ public final class NeuiSurfaceTarget {
 
   // Caller holds the lock.
   private void dropRendererLocked() {
-    if (renderer != null) renderer.destroy();
+    if (renderer != null) {
+      renderer.destroy();
+      liveRenderers.decrementAndGet();
+    }
     renderer = null;
     boundSurface = null;
     rebind = true;

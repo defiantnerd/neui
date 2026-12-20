@@ -42,6 +42,7 @@ public final class NeuiBridge {
   static final int EV_BACK = 9;          // the system Back (key, gesture or button)
   static final int EV_STOP = 10;         // the Activity is no longer visible (onStop)
   static final int EV_START = 11;        // visible again (onStart)
+  static final int EV_MSGBOX = 12;       // frame = the box's token, a = the NEUI_ID_* pressed (0 = none)
   // Input, through nativePostInput (frame = the target's frame id; x, y in px
   // of the surface; t = the event's own time, SystemClock.uptimeMillis base).
   static final int EV_TOUCH = 20;        // i0 action, i1 pointer id, i2 tool, i3 buttons, i4 meta, i5 new stream
@@ -61,6 +62,13 @@ public final class NeuiBridge {
    * thread, touches no neui state.
    */
   static native boolean nativeKeyWanted(int metaState, int keyCode, int unicode);
+  /**
+   * A DIALOG's window size in px, {w, h}, for a create size of `wDp` x `hDp`
+   * at `density` in an area of `availW` x `availH` px
+   * (hosts/shared/android/dialog_android.h, android_dialog_size). Pure, as
+   * nativeKeyWanted: safe on the UI thread.
+   */
+  static native int[] nativeDialogSize(int wDp, int hDp, float density, int availW, int availH);
 
   static final Handler ui = new Handler(Looper.getMainLooper());
   /** The newest Activity instance that is not destroyed; null between instances. */
@@ -163,6 +171,7 @@ public final class NeuiBridge {
     ui.post(() -> {
       NeuiActivity a = activity;
       if (a != null) a.setPointerIconType(type);
+      NeuiDialogs.setPointerIconType(type);
     });
   }
 

@@ -54,6 +54,7 @@ add_executable(neui_tests
   test_keys_web.cpp
   test_keys_android.cpp
   test_input_android.cpp
+  test_dialog_android.cpp
   test_touch_gesture.cpp
   # mujson lives in the core lib, but the suite links no library, so its TU is
   # compiled directly into the test executable (same pattern as the *.cpp above).
@@ -614,6 +615,38 @@ if(ANDROID)
     set_tests_properties(neui_android_close_from_handler PROPERTIES RUN_SERIAL ON TIMEOUT 180)
   endif()
 
+  # The blocking-UI harness (Stage 4): a test-only client with a modal and a
+  # non-modal DIALOG, message boxes, popup menus and a knob
+  # (tests/android/dialog_client.cpp), and an Instrumentation that drives them
+  # and asks Android about the windows (DialogHarness.java). The cases whose
+  # end is the process exiting (the owner destroyed from its dialog) are a
+  # script (dialog_close.sh).
+  add_library(neui_dialog_client SHARED android/dialog_client.cpp)
+  target_link_libraries(neui_dialog_client PRIVATE neui neui-xplhost log)
+  target_link_options(neui_dialog_client PRIVATE "-Wl,-u,JNI_OnLoad")
+  neui_android_apk(neui_dialog_client LIBRARY neui_dialog_client PACKAGE org.neui.tests.dialog_client)
+  neui_android_apk(neui_dialog_harness NO_GLUE
+    PACKAGE org.neui.tests.dialog_harness
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/DialogHarnessManifest.xml.in"
+    JAVA_SOURCES android/java/org/neui/test/DialogHarness.java)
+  if(CMAKE_HOST_UNIX)
+    foreach(mode run pump)
+      add_test(NAME neui_android_dialog_${mode}
+               COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
+                       org.neui.tests.dialog_harness/org.neui.test.DialogHarness
+                       "${CMAKE_BINARY_DIR}/apk/neui_dialog_client/neui_dialog_client.apk"
+                       "${CMAKE_BINARY_DIR}/apk/neui_dialog_harness/neui_dialog_harness.apk"
+                       -- -e mode ${mode})
+      # It turns the screen and leaves the app: never alongside another test
+      # that looks at the screen.
+      set_tests_properties(neui_android_dialog_${mode} PROPERTIES RUN_SERIAL ON TIMEOUT 420)
+    endforeach()
+    add_test(NAME neui_android_dialog_close
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/dialog_close.sh"
+                     "${CMAKE_BINARY_DIR}/apk/neui_dialog_client/neui_dialog_client.apk")
+    set_tests_properties(neui_android_dialog_close PROPERTIES RUN_SERIAL ON TIMEOUT 180)
+  endif()
+
   # The platform harness drives neui_path_example on the device's screen
   # (PixelCopy, the screen, gfxinfo, Home + return, rotation). The expected
   # pixels are the example's own colours in dp: the even-odd ring's hole and
@@ -633,6 +666,11 @@ if(ANDROID)
                        -- -e expect "300,90,FF1E232B/300,49,FFF59E4E/80,90,FF4E9CF5/200,200,FF1E232B")
       # It turns the screen: never alongside another test that looks at it.
       set_tests_properties(neui_android_smoke PROPERTIES RUN_SERIAL ON TIMEOUT 180)
+      # neui_example's About dialog (Stage 4): open, OK, reopen, Back.
+      add_test(NAME neui_android_about
+               COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/about_dialog.sh"
+                       "${CMAKE_BINARY_DIR}/apk/neui_example/neui_example.apk")
+      set_tests_properties(neui_android_about PROPERTIES RUN_SERIAL ON TIMEOUT 120)
     endif()
   endif()
 endif()

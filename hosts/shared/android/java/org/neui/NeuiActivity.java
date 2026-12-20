@@ -104,6 +104,9 @@ public class NeuiActivity extends Activity {
       return;
     }
     if (NeuiBridge.started) {
+      // The dialogs and message boxes the session has open (an earlier
+      // instance showed them) are made again on this one.
+      NeuiDialogs.attachAll(this);
       // The process outlived an earlier instance. The neui thread is up and
       // its frame (if any) draws into the surface this view now provides -
       // or, while the session is ending, NeuiBridge.onMainReturned restarts
@@ -194,9 +197,11 @@ public class NeuiActivity extends Activity {
 
   // ---- Back ------------------------------------------------------------------------
 
-  // Back goes to the neui thread while a frame is up (EV_BACK: a close request
-  // with the APP_QUIT veto; Stage 4 puts "dismiss a popup, else close the top
-  // DIALOG" in front of it). Without a frame it finishes the Activity, as
+  // Back goes to the neui thread while a frame is up (EV_BACK: an open popup
+  // menu, menubar menu or combo list closes; else the topmost modal DIALOG,
+  // else this frame gets a close request with the APP_QUIT veto - see
+  // platform_android.cpp handle_back). A DIALOG's window posts its own Back
+  // for its frame (NeuiDialogs.FrameDialog), a message box takes Back itself. Without a frame it finishes the Activity, as
   // Back always did. Which callback delivers it, per API level:
   //  - 29-32: onBackPressed (no OnBackInvokedDispatcher).
   //  - 33-35: the OnBackInvokedCallback, because the manifest sets
@@ -239,21 +244,28 @@ public class NeuiActivity extends Activity {
    * dispatch. BACK is Back (above), never a key.
    */
   @Override public boolean dispatchKeyEvent(KeyEvent e) {
-    final int code = e.getKeyCode(), action = e.getAction();
-    if (code != KeyEvent.KEYCODE_BACK
-        && (action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP)) {
-      final int meta = e.getMetaState();
-      final int unicode = e.getUnicodeChar(meta);
-      final int frame = view != null ? view.target.frameId : 0;
-      // No frame bound (before the first, after the last): nobody would get
-      // it, so Android keeps it.
-      if (frame != 0 && NeuiBridge.started && NeuiBridge.nativeKeyWanted(meta, code, unicode)) {
-        NeuiBridge.postInput(NeuiBridge.EV_KEY, frame, action, code, e.getRepeatCount(), unicode,
-                             meta, 0, e.getEventTime(), 0, 0, 0, 0);
-        return true;
-      }
-    }
+    if (forwardKey(e, view != null ? view.target.frameId : 0)) return true;
     return super.dispatchKeyEvent(e);
+  }
+
+  /**
+   * Posts a key event to `frame` when neui takes it (true); a DIALOG's window
+   * uses the same rule for its own frame (NeuiDialogs.FrameDialog). No frame
+   * bound (0: before the first, after the last): nobody would get it, so
+   * Android keeps it.
+   */
+  static boolean forwardKey(KeyEvent e, int frame) {
+    final int code = e.getKeyCode(), action = e.getAction();
+    if (code == KeyEvent.KEYCODE_BACK
+        || (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP))
+      return false;
+    final int meta = e.getMetaState();
+    final int unicode = e.getUnicodeChar(meta);
+    if (frame == 0 || !NeuiBridge.started || !NeuiBridge.nativeKeyWanted(meta, code, unicode))
+      return false;
+    NeuiBridge.postInput(NeuiBridge.EV_KEY, frame, action, code, e.getRepeatCount(), unicode,
+                         meta, 0, e.getEventTime(), 0, 0, 0, 0);
+    return true;
   }
 
   // ---- Configuration -------------------------------------------------------------
@@ -348,6 +360,8 @@ public class NeuiActivity extends Activity {
     // through surfaceChanged); the neui thread applies whichever changed.
     applyBarAppearance(config);
     NeuiBridge.postConfig(this);
+    // A dialog window keeps fitting the display (rotation, a size change).
+    NeuiDialogs.relayout(this);
   }
 
   @Override protected void onDestroy() {
@@ -357,6 +371,9 @@ public class NeuiActivity extends Activity {
     instances.remove(this);
     if (NeuiBridge.activity == this)
       NeuiBridge.activity = instances.isEmpty() ? null : instances.get(instances.size() - 1);
+    // This instance's dialog and message-box windows go with it (silently: a
+    // window going is no close request); the next instance shows them again.
+    NeuiDialogs.detachAll(this);
     // finish() (by the app or the system; Back is a close request with a veto
     // while a frame is up, see onBack), and no other instance left to show the
     // frames: the session ends, the frames close without a veto. A recreation or the system reclaiming a stopped
