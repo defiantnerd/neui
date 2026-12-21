@@ -201,9 +201,8 @@ final class NeuiDialogs {
   }
 
   // The part of the display a dialog window may use, in px: the window's
-  // bounds minus the system bars and the cutout. (API 29 has only the
-  // stable insets, deprecated from 30 on, where WindowMetrics replaces them.)
-  @SuppressWarnings("deprecation")
+  // bounds minus the system bars and the cutout (WindowMetrics from API 30 on;
+  // API 29 has no window metrics, so the configuration's screen size).
   static int[] availablePx(NeuiActivity a) {
     try {
       if (Build.VERSION.SDK_INT >= 30) {
@@ -213,15 +212,14 @@ final class NeuiDialogs {
             WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
         return new int[] { b.width() - in.left - in.right, b.height() - in.top - in.bottom };
       }
-      android.view.View d = a.getWindow().getDecorView();
-      int w = d.getWidth(), h = d.getHeight();
-      WindowInsets wi = d.getRootWindowInsets();
-      if (wi != null) {
-        w -= wi.getStableInsetLeft() + wi.getStableInsetRight();
-        h -= wi.getStableInsetTop() + wi.getStableInsetBottom();
-      }
-      if (w > 0 && h > 0) return new int[] { w, h };
+      // The configuration's screen size is the display minus the bars and
+      // the cutout, and it is already the new one in onConfigurationChanged
+      // (relayout), where the decor view still has the old orientation's
+      // size: a dialog turned to landscape would keep its portrait width.
+      android.content.res.Configuration c = a.getResources().getConfiguration();
       android.util.DisplayMetrics dm = a.getResources().getDisplayMetrics();
+      if (c.screenWidthDp > 0 && c.screenHeightDp > 0)
+        return new int[] { (int) (c.screenWidthDp * dm.density), (int) (c.screenHeightDp * dm.density) };
       return new int[] { dm.widthPixels, dm.heightPixels };
     } catch (RuntimeException e) {
       return new int[] { 0, 0 };   // unknown: no clamp
