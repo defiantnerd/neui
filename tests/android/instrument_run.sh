@@ -18,7 +18,7 @@
 # What it leaves behind on the device: the APKs stay installed (nothing is
 # uninstalled, except an installed copy signed with another key, which is
 # replaced - see below). The settings a harness changes - accelerometer_rotation,
-# user_rotation, font_scale, the night mode, the display-cutout emulation
+# user_rotation, font_scale, the display density, the night mode, the display-cutout emulation
 # overlay and the input method (the text harness selects a scripted one) -
 # are snapshotted here and put back on every exit, also when the
 # runner crashed or this script is interrupted (the harnesses restore them
@@ -79,7 +79,22 @@ if [ "$(secure default_input_method)" = "$test_ime" ]; then
 fi
 ime_default=$(secure default_input_method)
 ime_enabled=$(secure enabled_input_methods)
+# The display density override, if any ("Override density: N"; none = the
+# physical one). The repaint harness changes it.
+density_override() {
+  adb shell wm density </dev/null 2>/dev/null | tr -d '\r' | sed -n 's/^Override density: *//p'
+}
+density=$(density_override)
 restore() {
+  local d
+  d=$(density_override)
+  if [ "$d" != "$density" ]; then
+    if [ -n "$density" ]; then
+      adb shell wm density "$density" </dev/null >/dev/null 2>&1
+    else
+      adb shell wm density reset </dev/null >/dev/null 2>&1
+    fi
+  fi
   [ -n "$accel" ] && [ "$accel" != null ] \
     && adb shell settings put system accelerometer_rotation "$accel" </dev/null >/dev/null 2>&1
   [ -n "$user" ] && [ "$user" != null ] \

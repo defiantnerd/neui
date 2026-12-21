@@ -78,8 +78,14 @@
 // METRICS_CHANGED); the Activity's view pans so the caret stays above it.
 // The clipboard is ClipboardManager, called from this thread.
 //
-// Not yet: partial repaint (Stage 6), file dialogs and drag and drop
-// (Stage 7); each stub below names its stage.
+// Partial repaint (Stage 6): platform_invalidate_rect collects the frame's
+// damage, paint_window hands it to paint_frame, and the HWUI backend records
+// a partial frame into a patch node of the frame's tree (backends/hwui/,
+// org.neui.NeuiSurfaceTarget). A frame that is not presented is repainted in
+// full.
+//
+// Not yet: file dialogs and drag and drop (Stage 7); each stub below names
+// its stage.
 
 #include "host.h"
 #include "platform.h"
@@ -111,6 +117,7 @@
 // Full DataItem definition for the item-based clipboard stubs below.
 #include "../shared/clipboard_item.h"
 #include "../shared/cursor_kind.h"
+#include "../shared/damage.h"
 #include "../shared/metrics.h"
 #include "../shared/resource_provider.h"
 #include "../shared/touch_gesture.h"
@@ -290,7 +297,12 @@ namespace
     bool      has_surface  = false;
     float     density      = 1.0f;     // physical px per logical px (dp)
     uint32_t  px_w = 0, px_h = 0;      // surface size, physical px
+    // needs_paint = a FULL repaint is pending (every invalidation path but
+    // platform_invalidate_rect sets it); `damage` collects the partial-repaint
+    // rects that one queues, and only matters while needs_paint is false - a
+    // pending full repaint absorbs it (as on Linux and the web).
     bool      needs_paint  = false;
+    neui_detail::DamageRegion damage;
     bool      toast_anim   = false;
     bool      clock_anim   = false;
     bool      warned_drop  = false;
@@ -482,7 +494,7 @@ namespace
 
   bool paint_pending(const AndroidFrame* f)
   {
-    if (!f->needs_paint || !f->has_surface) return false;
+    if ((!f->needs_paint && f->damage.empty()) || !f->has_surface) return false;
     for (int id : painting()) if (id == f->id) return false;   // being painted, further out
     return true;
   }
@@ -499,8 +511,13 @@ namespace
   void paint_window(AndroidFrame* f)
   {
     // Taken before painting, so an invalidation raised DURING the paint is
-    // kept for the next frame.
+    // kept for the next frame. Partial only when nothing asked for a full
+    // repaint since the last frame; paint_frame falls back to full when the
+    // backend refuses or the damage covers most of the frame.
+    const bool full = f->needs_paint;
+    neui_detail::DamageRegion damage = std::move(f->damage);
     f->needs_paint = false;
+    f->damage.clear();
     if (!f->session) return;
     auto* wd = f->session->get_widget(f->widget_index);
     if (!wd || !wd->render_ctx) return;
@@ -509,7 +526,7 @@ namespace
     neui_render_ctx_t ctx = wd->render_ctx;
     painting().push_back(id);
     g_in_paint = true;
-    f->session->paint_frame(ctx, f->widget_index, nullptr);
+    f->session->paint_frame(ctx, f->widget_index, full ? nullptr : &damage);
     painting().pop_back();
     g_in_paint = !painting().empty();
     if (AndroidFrame* g = find_frame(id)) g->ime_caret_dirty = true;   // the paint placed the widgets
@@ -530,8 +547,10 @@ namespace
         break;
       case neui_hwui_backend::present_dropped:
         // Not shown (HWUI skipped it, a surface change was in progress, a
-        // lost surface being retried): paint again at the next vsync - but
-        // not forever. After k_max_dropped in a row (half a second at 60 Hz)
+        // lost surface being retried, a partial frame whose retained content
+        // went away): paint again at the next vsync, in full - the backend
+        // refuses partial frames until a full one is presented - but not
+        // forever. After k_max_dropped in a row (half a second at 60 Hz)
         // the frame counts as presented, so a renderer that drops every frame
         // cannot keep the loop repainting at the display rate; the next
         // invalidation or surface record tries again.
@@ -545,10 +564,16 @@ namespace
         }
         break;
       case neui_hwui_backend::present_failed:
+        // The frame (and with it the damage moved out above) was not shown,
+        // and what the surface holds is unknown: paint it again in full - at
+        // the next vsync while a surface is there (none: present_no_surface
+        // and EV_SURFACE handle that), within the same budget as a dropped
+        // frame, so a frame that fails every time cannot spin the loop.
         if (!f->warned_drop) {
           __android_log_print(ANDROID_LOG_WARN, k_tag, "frame %d: a frame was dropped", f->id);
           f->warned_drop = true;
         }
+        if (++f->dropped_in_a_row < k_max_dropped) f->needs_paint = true;
         break;
     }
   }
@@ -3173,10 +3198,16 @@ namespace
     f->dropped_in_a_row = 0;
   }
 
-  // Full frames until Stage 6 (the backend has no set_frame_damage yet).
-  void platform_invalidate_rect(void* native_handle, int, int, int, int)
+  // Partial repaint (Stage 6): the rect joins the frame's damage, unless a
+  // full repaint is pending anyway. Window units = logical px (no frame zoom
+  // on Android).
+  void platform_invalidate_rect(void* native_handle, int x, int y, int w, int h)
   {
-    platform_invalidate(native_handle);
+    if (!native_handle) return;
+    auto* f = static_cast<AndroidFrame*>(native_handle);
+    f->dropped_in_a_row = 0;
+    if (f->needs_paint) return;
+    f->damage.add({ x, y, w, h });
   }
 
   // Paint now. Presents outside the vsync pacing, which is fine for the rare

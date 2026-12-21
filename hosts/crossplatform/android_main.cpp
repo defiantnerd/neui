@@ -10,8 +10,12 @@
 
 #include <jni.h>
 #include <pthread.h>
+#include <unistd.h>
 #include <android/log.h>
 
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -59,9 +63,63 @@ namespace
     return nullptr;
   }
 
+  // stdout / stderr of an app process go nowhere on Android. For debugging
+  // they are sent to logcat instead, a line at a time (tag neui-stdio): with
+  // NEUI_ANDROID_STDIO=1, and with NEUI_DEBUG_PAINT_STATS=1 (the host prints
+  // those stats to stderr). Not by default: GL drivers write to stdout too
+  // (the emulator's, a few lines per shader). The reader blocks in read()
+  // between lines.
+  void* stdio_reader(void* arg)
+  {
+    const int fd = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+    std::string line;
+    char buf[512];
+    for (;;) {
+      const ssize_t n = read(fd, buf, sizeof buf);
+      if (n <= 0) break;
+      for (ssize_t i = 0; i < n; ++i) {
+        if (buf[i] == '\n') {
+          __android_log_write(ANDROID_LOG_INFO, "neui-stdio", line.c_str());
+          line.clear();
+        } else if (line.size() < 4000) {
+          line += buf[i];
+        }
+      }
+    }
+    return nullptr;
+  }
+
+  bool env_on(const char* name)
+  {
+    const char* v = std::getenv(name);
+    return v && *v && *v != '0';
+  }
+
+  void redirect_stdio()
+  {
+    if (!env_on("NEUI_ANDROID_STDIO") && !env_on("NEUI_DEBUG_PAINT_STATS")) return;
+    int p[2];
+    if (pipe(p) != 0) return;
+    // The reader first: with no reader a full pipe would block the writer.
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t t;
+    const int r = pthread_create(&t, &attr, stdio_reader,
+                                 reinterpret_cast<void*>(static_cast<intptr_t>(p[0])));
+    pthread_attr_destroy(&attr);
+    if (r != 0) { close(p[0]); close(p[1]); return; }
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
+    dup2(p[1], STDOUT_FILENO);
+    dup2(p[1], STDERR_FILENO);
+    close(p[1]);
+  }
+
   void JNICALL native_start(JNIEnv* env, jclass, jobjectArray args, jobject assets)
   {
     if (g_args) return;   // once per process
+    redirect_stdio();
     xpl_host::android_set_assets(env, assets);
     g_args = new std::vector<std::string>();
     const jsize n = args ? env->GetArrayLength(args) : 0;

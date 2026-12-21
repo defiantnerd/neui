@@ -280,6 +280,23 @@ public final class AndroidSmoke extends Instrumentation {
     }
     say(phase + ": screen matches the surface at " + r[1] + " of " + r[0] + " samples");
     check(r[0] > 100 && r[1] == r[0], phase + ": the screen shows the surface's pixels");
+    if (!(r[0] > 100 && r[1] == r[0])) {
+      // Kept for the failure's diagnosis: what the screen and the surface showed.
+      save(getUiAutomation().takeScreenshot(), phase + "-screen.png");
+      save(surface, phase + "-surface.png");
+    }
+  }
+
+  private void save(Bitmap b, String name) {
+    java.io.File dir = getTargetContext().getExternalFilesDir(null);
+    if (b == null || dir == null) return;
+    java.io.File f = new java.io.File(dir, "smoke-" + name);
+    try (java.io.FileOutputStream o = new java.io.FileOutputStream(f)) {
+      b.compress(Bitmap.CompressFormat.PNG, 100, o);
+      say("  saved " + f.getAbsolutePath());
+    } catch (Exception e) {
+      say("  could not save " + f + ": " + e);
+    }
   }
 
   // {samples, matching}. The screenshot comes in the display's current
@@ -489,8 +506,14 @@ public final class AndroidSmoke extends Instrumentation {
       for (int i = 0; i < w; ++i) if (!close(a[i], b[i], 2)) ++diff;
     }
     say("  " + diff + " of " + ((long) w * h) + " pixels differ");
+    if (diff * 1000 > (long) w * h) {
+      save(x, "differ-" + (++saved) + "-expected.png");
+      save(y, "differ-" + saved + "-got.png");
+    }
     return diff * 1000 <= (long) w * h;   // at most 0.1 %
   }
+
+  private int saved;
 
   private static ArrayList<Expect> parseExpect(String s) {
     ArrayList<Expect> out = new ArrayList<>();

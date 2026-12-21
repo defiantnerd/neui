@@ -33,7 +33,17 @@
 //     the ops and the Java side share.
 //   - Bitmaps live on the Java side (an id per android.graphics.Bitmap,
 //     shared by every context). One destroyed while a frame that drew it is
-//     still being recorded is released after that frame's replay.
+//     still being recorded is released after that frame's replay. A display
+//     list that drew it (base, or a patch node that outlives many frames)
+//     keeps HWUI's own reference to the Bitmap, so dropping ours never pulls
+//     pixels from under a node (Stage 0, item 5); the Bitmap is never written
+//     after creation.
+//   - Partial repaint (set_frame_damage, Stage 6): a partial frame records
+//     only the host's culled ops into one patch node of the target's tree,
+//     root = { base, patch[0..K-1] } (hosts/shared/android/
+//     patch_pool_android.h decides which node; org.neui.NeuiSurfaceTarget
+//     records and draws it). Anything that leaves the retained content in
+//     doubt makes the next frame full.
 //
 // All coordinates are logical px (1 logical px = 1 dp); colours 0xAARRGGBB;
 // bitmaps arrive as premultiplied BGRA8, which is what ARGB_8888 holds with R
@@ -46,6 +56,8 @@
 // files (the platform layer installs the reader), so a font named by a
 // relative path loads from the app's assets like an image does.
 #include "../../hosts/shared/resource_provider.h"
+// Partial repaint: the patch-node bookkeeping (Tier-1 tested).
+#include "../../hosts/shared/android/patch_pool_android.h"
 
 #include <android/bitmap.h>
 #include <android/log.h>
@@ -53,7 +65,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -94,6 +108,8 @@ namespace
   jmethodID m_present         = nullptr; // NeuiSurfaceTarget.present([II[CJ)I
   jmethodID m_last_hw         = nullptr; // NeuiSurfaceTarget.lastFrameHardware()Z
   jmethodID m_release_render  = nullptr; // NeuiSurfaceTarget.releaseRenderer()V
+  jmethodID m_can_patch       = nullptr; // NeuiSurfaceTarget.canPatch(II)I
+  jmethodID m_present_patch   = nullptr; // NeuiSurfaceTarget.presentPatch([II[CJ[II)I
   bool g_jni_ok = false;
 
   int64_t g_vsync_ns = 0;
@@ -292,7 +308,110 @@ namespace
 
     jintArray  j_ops = nullptr;  jsize j_ops_cap = 0;
     jcharArray j_text = nullptr; jsize j_text_cap = 0;
+
+    // Partial repaint (window contexts; see set_frame_damage). The pool says
+    // which patch node of the Java side's tree a partial frame records into;
+    // it is ready only after a full frame presented at the current size and
+    // scale (base_*). pending_* is what set_frame_damage accepted for the next
+    // frame, frame_* what the frame being recorded does with it. gen is the
+    // Java side's retained-content generation the plan was made against.
+    neui_detail::PatchPool       pool;
+    uint32_t                     base_w = 0, base_h = 0;
+    float                        base_scale = 0.0f;
+    bool                         pending_partial = false;
+    neui_detail::PatchPool::Plan pending_plan;
+    int32_t                      pending_gen = -1;
+    bool                         pending_software = false;   // the partial frame goes to the software path
+    bool                         frame_partial = false;
+    bool                         frame_software = false;
+    neui_detail::PatchPool::Plan frame_plan;
+    int32_t                      frame_gen = -1;
+    std::vector<int32_t>         patch;   // the plan as presentPatch reads it
+    jintArray  j_patch = nullptr; jsize j_patch_cap = 0;
   };
+
+  // NEUI_ANDROID_PATCHES=<n>: the pool size, 0 = no partial frames (an A/B
+  // switch that leaves the host's culling alone, unlike
+  // NEUI_DEBUG_FULL_REPAINT). Read once.
+  int patch_slots()
+  {
+    static const int n = [] {
+      const char* v = std::getenv("NEUI_ANDROID_PATCHES");
+      if (!v || !*v) return neui_detail::k_patch_slots_default;
+      const int k = std::atoi(v);
+      return k < 0 ? 0 : k > neui_detail::k_patch_slots_max ? neui_detail::k_patch_slots_max : k;
+    }();
+    return n;
+  }
+
+  // NEUI_ANDROID_PATCH_OVERDRAW=<percent>: the overdraw bound (tuning; see
+  // patch_pool_android.h). Read once.
+  double patch_overdraw()
+  {
+    static const double f = [] {
+      const char* v = std::getenv("NEUI_ANDROID_PATCH_OVERDRAW");
+      const int pct = v && *v ? std::atoi(v) : 0;
+      return pct > 0 ? pct / 100.0 : neui_detail::k_patch_max_overdraw;
+    }();
+    return f;
+  }
+
+  // NEUI_ANDROID_PATCH_COST=<percent>: the op bound (tuning; see
+  // patch_pool_android.h). Read once.
+  double patch_cost()
+  {
+    static const double f = [] {
+      const char* v = std::getenv("NEUI_ANDROID_PATCH_COST");
+      const int pct = v && *v ? std::atoi(v) : 0;
+      return pct > 0 ? pct / 100.0 : neui_detail::k_patch_max_cost;
+    }();
+    return f;
+  }
+
+  // NEUI_DEBUG_PAINT_STATS=1: once a second, what set_frame_damage decided
+  // and why (logcat, tag neui-paint). Read once.
+  struct DamageStats
+  {
+    long full = 0, partial = 0, partial_empty = 0, not_presented = 0;
+    long no_base = 0, pool_full = 0, overdraw = 0, cost = 0, java_refused = 0, off = 0;
+    long live_max = 0;
+    long ints_full = 0, ints_partial = 0, text_full = 0, text_partial = 0;   // command buffer
+    int64_t last_ns = 0;
+  };
+  DamageStats g_stats;
+  bool stats_on()
+  {
+    static const bool on = [] {
+      const char* v = std::getenv("NEUI_DEBUG_PAINT_STATS");
+      return v && *v && *v != '0';
+    }();
+    return on;
+  }
+  int64_t mono_ns()
+  {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+  }
+  void stats_tick()
+  {
+    if (!stats_on()) return;
+    const int64_t now = mono_ns();
+    if (g_stats.last_ns == 0) { g_stats.last_ns = now; return; }
+    if (now - g_stats.last_ns < 1000000000LL) return;
+    __android_log_print(ANDROID_LOG_INFO, "neui-paint",
+                        "frames: %ld full, %ld partial (%ld with nothing on the surface), "
+                        "%ld not presented; refused: %ld no base, %ld pool full, %ld overdraw, %ld cost, "
+                        "%ld by the target, %ld off; most live patches %ld; command buffer "
+                        "avg %ld B full, %ld B partial",
+                        g_stats.full, g_stats.partial, g_stats.partial_empty, g_stats.not_presented,
+                        g_stats.no_base, g_stats.pool_full, g_stats.overdraw, g_stats.cost, g_stats.java_refused,
+                        g_stats.off, g_stats.live_max,
+                        g_stats.full ? (g_stats.ints_full * 4 + g_stats.text_full * 2) / g_stats.full : 0L,
+                        g_stats.partial ? (g_stats.ints_partial * 4 + g_stats.text_partial * 2) / g_stats.partial : 0L);
+    g_stats = DamageStats{};
+    g_stats.last_ns = now;
+  }
 
   int g_frames_open = 0;   // contexts between begin_frame and end_frame
 
@@ -490,6 +609,9 @@ namespace
     if (!g_jni_ok || !native_handle) return nullptr;
     auto* st = new HwCtx();
     st->target = static_cast<jobject>(native_handle);
+    st->pool.set_slots(patch_slots());
+    st->pool.set_max_overdraw(patch_overdraw());
+    st->pool.set_max_cost(patch_cost());
     st->w_px = width ? width : 1;
     st->h_px = height ? height : 1;
     return st;
@@ -509,6 +631,7 @@ namespace
       if (st->bitmap)  e->DeleteGlobalRef(st->bitmap);
       if (st->j_ops)   e->DeleteGlobalRef(st->j_ops);
       if (st->j_text)  e->DeleteGlobalRef(st->j_text);
+      if (st->j_patch) e->DeleteGlobalRef(st->j_patch);
     }
     delete st;
     flush_deferred_bitmaps();
@@ -527,6 +650,15 @@ namespace
     auto* st = static_cast<HwCtx*>(raw);
     if (!st) return;
     if (!st->in_frame) { st->in_frame = true; ++g_frames_open; }
+    // The damage set_frame_damage accepted is this frame's; a frame without
+    // one is full (renderer.h).
+    st->frame_partial = st->pending_partial;
+    st->frame_plan = std::move(st->pending_plan);
+    st->frame_gen = st->pending_gen;
+    st->frame_software = st->pending_software;
+    st->pending_partial = false;
+    st->pending_software = false;
+    st->pending_plan = neui_detail::PatchPool::Plan{};
     st->ops.clear();
     st->text.clear();
     st->alpha_stack.clear();
@@ -568,6 +700,35 @@ namespace
     return !failed(e);
   }
 
+  // The partial frame's plan as presentPatch reads it: slot, empty mask,
+  // generation, bounds (x, y, w, h), rect count, then x, y, w, h per rect -
+  // all device px.
+  bool upload_patch(JNIEnv* e, HwCtx* st)
+  {
+    const auto& p = st->frame_plan;
+    auto& v = st->patch;
+    v.clear();
+    v.push_back(p.slot);
+    v.push_back(static_cast<int32_t>(p.empty_mask));
+    v.push_back(st->frame_gen);
+    v.push_back(p.bounds.x); v.push_back(p.bounds.y);
+    v.push_back(p.bounds.w); v.push_back(p.bounds.h);
+    v.push_back(static_cast<int32_t>(p.rects.size()));
+    for (const auto& r : p.rects) { v.push_back(r.x); v.push_back(r.y); v.push_back(r.w); v.push_back(r.h); }
+    const jsize n = static_cast<jsize>(v.size());
+    if (n > st->j_patch_cap || !st->j_patch) {
+      if (st->j_patch) e->DeleteGlobalRef(st->j_patch);
+      const jsize cap = std::max<jsize>(n + 16, 64);
+      jintArray a = e->NewIntArray(cap);
+      if (!a) { failed(e); st->j_patch = nullptr; st->j_patch_cap = 0; return false; }
+      st->j_patch = static_cast<jintArray>(e->NewGlobalRef(a));
+      e->DeleteLocalRef(a);
+      st->j_patch_cap = cap;
+    }
+    e->SetIntArrayRegion(st->j_patch, 0, n, v.data());
+    return !failed(e);
+  }
+
   void hw_end_frame(neui_render_ctx_t raw)
   {
     auto* st = static_cast<HwCtx*>(raw);
@@ -576,17 +737,29 @@ namespace
     if (!st->in_frame) { st->status = present_failed; return; }
     st->in_frame = false;
     if (g_frames_open > 0) --g_frames_open;
+    const bool partial = st->frame_partial;
+    st->frame_partial = false;
     JNIEnv* e = env();
     st->status = present_failed;
-    if (e && g_jni_ok && upload(e, st)) {
+    if (partial && st->frame_plan.slot < 0) {
+      // Every damage rect was off the surface: nothing visible changed, and
+      // nothing is recorded or drawn.
+      st->status = present_ok;
+      ++g_stats.partial_empty;
+      ++g_stats.partial;
+    } else if (e && g_jni_ok && upload(e, st)) {
       const jint n = static_cast<jint>(st->ops.size());
       if (st->offscreen) {
         const jboolean ok = e->CallStaticBooleanMethod(g_renderer, m_replay_bitmap, st->bitmap,
                                                        st->j_ops, n, st->j_text);
         if (!failed(e) && ok) st->status = present_ok;
-      } else {
-        const jint r = e->CallIntMethod(st->target, m_present, st->j_ops, n, st->j_text,
-                                        static_cast<jlong>(g_vsync_ns));
+      } else if (!partial || upload_patch(e, st)) {
+        const jint r = partial
+          ? e->CallIntMethod(st->target, m_present_patch, st->j_ops, n, st->j_text,
+                             static_cast<jlong>(g_vsync_ns), st->j_patch,
+                             static_cast<jint>(st->patch.size()))
+          : e->CallIntMethod(st->target, m_present, st->j_ops, n, st->j_text,
+                             static_cast<jlong>(g_vsync_ns));
         if (!failed(e)) {
           st->status = static_cast<PresentStatus>(r);
           if (r == present_ok) {
@@ -595,6 +768,42 @@ namespace
           }
         }
       }
+    }
+    if (!st->offscreen) {
+      // What the Java side's tree holds now. Only a presented frame moves the
+      // pool on; any other outcome - dropped after it was recorded, no
+      // surface, a failure - leaves the surface's content unknown, so the
+      // next frame is full (the platform repaints in full after a frame that
+      // was not shown, and this refuses whatever it asks until then).
+      if (st->status == present_ok) {
+        if (partial) {
+          // Its cost: the ops, replayed once per rect (presentPatch). On the
+          // software path no node holds it: the pool is not involved.
+          if (!st->frame_software)
+            st->pool.commit(st->frame_plan, static_cast<int64_t>(st->ops.size()) *
+                                            static_cast<int64_t>(st->frame_plan.rects.size()));
+          if (st->frame_plan.slot >= 0) {
+            ++g_stats.partial;
+            g_stats.ints_partial += static_cast<long>(st->ops.size());
+            g_stats.text_partial += static_cast<long>(st->text.size());
+          }
+        } else {
+          st->pool.base_recorded(static_cast<int64_t>(st->ops.size()));
+          st->base_w = st->w_px;
+          st->base_h = st->h_px;
+          st->base_scale = st->scale;
+          ++g_stats.full;
+          g_stats.ints_full += static_cast<long>(st->ops.size());
+          g_stats.text_full += static_cast<long>(st->text.size());
+        }
+        const long live = st->pool.live_count();
+        if (live > g_stats.live_max) g_stats.live_max = live;
+      } else {
+        st->pool.lost();
+        ++g_stats.not_presented;
+      }
+      st->frame_plan = neui_detail::PatchPool::Plan{};
+      stats_tick();
     }
     // The vsync time belongs to the window frame it was set for; an
     // off-screen frame ended inside that window's paint must not consume it.
@@ -1227,6 +1436,72 @@ namespace
     return true;
   }
 
+  // ---- Partial repaint (plans/android-host.md decision 3, Stage 6) ---------------
+  //
+  // A partial frame is recorded into one patch node of the target's tree
+  // (root = { base, patch[0..K-1] }, org.neui.NeuiSurfaceTarget) instead of
+  // re-recording base, so a frame replays only the host's culled ops and HWUI
+  // sees only that node change. Accepted only while the target says its
+  // retained content is what this context last presented (canPatch: same
+  // surface, size and renderer path) and the pool has a slot for it
+  // (hosts/shared/android/patch_pool_android.h). Off-screen contexts are
+  // always full.
+  constexpr int32_t k_patch_software = 1 << 30;   // NeuiSurfaceTarget.PATCH_SOFTWARE
+
+  bool hw_set_frame_damage(neui_render_ctx_t raw, const float* rects_xywh, int count)
+  {
+    auto* st = static_cast<HwCtx*>(raw);
+    if (!st) return false;
+    st->pending_partial = false;
+    st->pending_plan = neui_detail::PatchPool::Plan{};
+    st->pending_gen = -1;
+    st->pending_software = false;
+    if (!rects_xywh || count <= 0 || st->offscreen || !st->target) return false;
+    if (st->pool.slots() == 0) { ++g_stats.off; return false; }
+    if (!st->pool.ready() || st->base_w != st->w_px || st->base_h != st->h_px ||
+        st->base_scale != st->scale) {
+      ++g_stats.no_base;
+      return false;
+    }
+    JNIEnv* e = env();
+    if (!e || !g_jni_ok) return false;
+    const jint gen = e->CallIntMethod(st->target, m_can_patch, static_cast<jint>(st->w_px),
+                                      static_cast<jint>(st->h_px));
+    if (failed(e) || gen < 0) {
+      st->pool.lost();
+      ++g_stats.java_refused;
+      return false;
+    }
+    const auto rects = neui_detail::patch_device_rects(rects_xywh, count, st->scale,
+                                                       static_cast<int>(st->w_px),
+                                                       static_cast<int>(st->h_px));
+    neui_detail::PatchPool::Plan plan;
+    if (gen & k_patch_software) {
+      // The software path copies the damage from a scratch bitmap into the
+      // frame it keeps: no nodes, no overdraw, no slot. Every partial frame
+      // is accepted (the pool's bookkeeping is for the GPU tree only).
+      plan.rects = rects;
+      for (const auto& r : rects) plan.bounds = neui_detail::damage_rect_union(plan.bounds, r);
+      plan.slot = rects.empty() ? -1 : 0;
+      st->pending_partial = true;
+      st->pending_software = true;
+      st->pending_plan = std::move(plan);
+      st->pending_gen = gen & ~k_patch_software;
+      return true;
+    }
+    switch (st->pool.plan(rects, static_cast<int>(st->w_px), static_cast<int>(st->h_px), plan)) {
+      case neui_detail::PatchPool::plan_ok: break;
+      case neui_detail::PatchPool::refuse_no_base:   ++g_stats.no_base;   return false;
+      case neui_detail::PatchPool::refuse_pool_full: ++g_stats.pool_full; return false;
+      case neui_detail::PatchPool::refuse_overdraw:  ++g_stats.overdraw;  return false;
+      case neui_detail::PatchPool::refuse_cost:      ++g_stats.cost;      return false;
+    }
+    st->pending_partial = true;
+    st->pending_plan = std::move(plan);
+    st->pending_gen = gen;
+    return true;
+  }
+
   neui_render_backend_t g_backend = {
     NEUI_VERSION,
     hw_create_context,
@@ -1276,8 +1551,7 @@ namespace
     hw_stroke_path_gradient,
     hw_font_metrics,
     hw_push_font_styled,
-    // set_frame_damage: full frames only until Stage 6 (patch nodes).
-    nullptr,
+    hw_set_frame_damage,
     hw_get_device_transform,
     // No GPU shader programs: shaders run on the CPU executor and arrive as
     // bitmaps, as on Cairo / Canvas 2D (AGSL is Stage 8).
@@ -1327,9 +1601,12 @@ namespace
     m_present         = method(e, g_target, "present", "([II[CJ)I");
     m_last_hw         = method(e, g_target, "lastFrameHardware", "()Z");
     m_release_render  = method(e, g_target, "releaseRenderer", "()V");
+    m_can_patch       = method(e, g_target, "canPatch", "(II)I");
+    m_present_patch   = method(e, g_target, "presentPatch", "([II[CJ[II)I");
     g_jni_ok = m_create_bitmap && m_register_bitmap && m_release_bitmap && m_define_font &&
                m_measure && m_metrics && m_register_font && m_unregister_font && m_drop_fonts &&
-               m_replay_bitmap && m_present && m_last_hw && m_release_render;
+               m_replay_bitmap && m_present && m_last_hw && m_release_render &&
+               m_can_patch && m_present_patch;
     if (!g_jni_ok)
       __android_log_print(ANDROID_LOG_ERROR, k_tag,
                           "HWUI backend: the org.neui Java glue is missing from the APK");

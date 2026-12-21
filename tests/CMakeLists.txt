@@ -56,6 +56,7 @@ add_executable(neui_tests
   test_input_android.cpp
   test_dialog_android.cpp
   test_ime_android.cpp
+  test_patch_pool_android.cpp
   test_touch_gesture.cpp
   # mujson lives in the core lib, but the suite links no library, so its TU is
   # compiled directly into the test executable (same pattern as the *.cpp above).
@@ -672,6 +673,36 @@ if(ANDROID)
     # It turns the screen, switches the input method and leaves the app:
     # never alongside another test that looks at the screen.
     set_tests_properties(neui_android_text PROPERTIES RUN_SERIAL ON TIMEOUT 420)
+  endif()
+
+  # The partial-repaint harness (Stage 6): a test-only client whose widgets
+  # paint only from values the harness sets (tests/android/repaint_client.cpp),
+  # and an Instrumentation that compares every partial frame with a full
+  # repaint of the same state by PixelCopy (RepaintHarness.java) - on the GPU,
+  # in software, and with NEUI_DEBUG_FULL_REPAINT=1 against the GPU run's
+  # images.
+  add_library(neui_repaint_client SHARED android/repaint_client.cpp)
+  target_link_libraries(neui_repaint_client PRIVATE neui neui-xplhost log)
+  target_link_options(neui_repaint_client PRIVATE "-Wl,-u,JNI_OnLoad")
+  neui_android_apk(neui_repaint_client LIBRARY neui_repaint_client PACKAGE org.neui.tests.repaint_client)
+  neui_android_apk(neui_repaint_harness NO_GLUE
+    PACKAGE org.neui.tests.repaint_harness
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/RepaintHarnessManifest.xml.in"
+    JAVA_SOURCES android/java/org/neui/test/RepaintHarness.java)
+  if(CMAKE_HOST_UNIX)
+    foreach(mode gpu software fullrepaint)
+      add_test(NAME neui_android_repaint_${mode}
+               COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
+                       org.neui.tests.repaint_harness/org.neui.test.RepaintHarness
+                       "${CMAKE_BINARY_DIR}/apk/neui_repaint_client/neui_repaint_client.apk"
+                       "${CMAKE_BINARY_DIR}/apk/neui_repaint_harness/neui_repaint_harness.apk"
+                       -- -e mode ${mode})
+      # It turns the screen and changes the font scale and the density:
+      # never alongside another test that looks at the screen.
+      set_tests_properties(neui_android_repaint_${mode} PROPERTIES RUN_SERIAL ON TIMEOUT 420)
+    endforeach()
+    # The full-repaint run compares with the images of the GPU run.
+    set_tests_properties(neui_android_repaint_fullrepaint PROPERTIES DEPENDS neui_android_repaint_gpu)
   endif()
 
   # The platform harness drives neui_path_example on the device's screen

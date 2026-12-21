@@ -337,8 +337,25 @@ void run_smoke()
     }
   }
 
-  // --- Partial repaint is not offered yet (full frames until Stage 6). -------
-  check(be->set_frame_damage == nullptr, "set_frame_damage is NULL (full frames)");
+  // --- Partial repaint (Stage 6) is for window contexts only: an off-screen
+  // context refuses it and keeps drawing full frames. (Window contexts are
+  // checked on the device by tests/android/java/org/neui/test/RepaintHarness.)
+  check(be->set_frame_damage != nullptr, "set_frame_damage is offered");
+  if (be->set_frame_damage) {
+    neui_render_ctx_t off = be->create_offscreen_context(8, 8, 1.0f);
+    if (off) {
+      be->begin_frame(off, 0xFF0000FFu);
+      be->end_frame(off);
+      const float r[4] = { 0, 0, 2, 2 };
+      check(!be->set_frame_damage(off, r, 1), "an off-screen context refuses partial frames");
+      be->begin_frame(off, 0xFF00FF00u);   // a full frame: all of it green
+      be->end_frame(off);
+      std::vector<uint8_t> small(8 * 8 * 4, 0);
+      check(be->read_pixels_bgra(off, small.data()) && px(small, 8, 7, 7)[1] == 255 &&
+            px(small, 8, 7, 7)[0] == 0, "after the refusal the frame is full");
+      be->destroy_context(off);
+    }
+  }
   check(be->create_shader_program == nullptr, "no GPU shader programs (CPU executor)");
 
   // --- The path survives other draws (renderer.h: valid until begin_path). --

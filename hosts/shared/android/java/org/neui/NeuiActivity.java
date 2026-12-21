@@ -51,7 +51,14 @@ import java.util.ArrayList;
  *    before main() starts - the debug switches neui reads elsewhere from the
  *    environment (NEUI_DEBUG_FULL_REPAINT, ...) work this way too.
  *    NEUI_ANDROID_RENDER=software draws through Surface.lockCanvas instead of
- *    the GPU, for A/B checks.
+ *    the GPU, for A/B checks. Partial repaint (Stage 6): NEUI_DEBUG_FULL_REPAINT=1
+ *    and NEUI_DEBUG_DAMAGE=1 as on every xpl platform; NEUI_DEBUG_PAINT_STATS=1
+ *    logs once a second (logcat tags neui-paint and, for the host's own line
+ *    on stderr, neui-stdio); NEUI_ANDROID_PATCHES=<n> sets the patch pool size
+ *    (0 = every frame full, an A/B switch on the backend alone);
+ *    NEUI_ANDROID_PATCH_OVERDRAW=<percent> and NEUI_ANDROID_PATCH_COST=<percent>
+ *    its two bounds (patch_pool_android.h);
+ *    NEUI_ANDROID_STDIO=1 sends stdout / stderr to logcat (neui-stdio).
  *  - `--esa neui.args a,b,c`: argv[1..] of main().
  *
  * Window: edge to edge. The surface covers the whole window, under the status
