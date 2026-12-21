@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- GPU shaders vs the CPU executor (tests/shader_gpu_smoke_android.cpp): an APK with no
+     Activity, run as an Instrumentation of itself by instrument_run.sh. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          package="@NEUI_APK_PACKAGE@">
+  <uses-sdk android:minSdkVersion="@NEUI_APK_MIN_SDK@" android:targetSdkVersion="@NEUI_APK_TARGET_SDK@"/>
+  <application android:label="@NEUI_APK_LABEL@" android:hasCode="true"
+               android:extractNativeLibs="true"/>
+  <instrumentation android:name="org.neui.test.ShaderGpuSmoke"
+                   android:targetPackage="@NEUI_APK_PACKAGE@"/>
+</manifest>

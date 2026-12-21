@@ -48,7 +48,7 @@ public final class NeuiRenderer {
       OP_CLIP_RECT = 6, OP_CLEAR = 7, OP_FILL_RECT = 8, OP_STROKE_RECT = 9, OP_TEXT = 10,
       OP_PATH = 11, OP_FILL_PATH = 12, OP_STROKE_STYLE = 13, OP_STROKE_PATH = 14,
       OP_GRADIENT = 15, OP_FILL_RECT_SHADER = 16, OP_FILL_PATH_SHADER = 17,
-      OP_STROKE_PATH_SHADER = 18, OP_BITMAP = 19;
+      OP_STROKE_PATH_SHADER = 18, OP_BITMAP = 19, OP_RUNTIME_SHADER = 20;
   static final int V_MOVE = 1, V_LINE = 2, V_QUAD = 3, V_CUBIC = 4, V_CLOSE = 5;
 
   // ---- Bitmaps --------------------------------------------------------------
@@ -79,6 +79,74 @@ public final class NeuiRenderer {
     if (id <= 0 || id >= bitmaps.size() || bitmaps.get(id) == null) return;
     bitmaps.set(id, null);
     freeBitmapIds.add(id);
+    if (shadersUsed) NeuiShaders.forgetBitmap(id);
+  }
+
+  static Bitmap bitmapById(int id) {
+    return id > 0 && id < bitmaps.size() ? bitmaps.get(id) : null;
+  }
+
+  // ---- GPU shader programs (Stage 8) -----------------------------------------
+  // AGSL through RuntimeShader, API 33+ only: org.neui.NeuiShaders is never
+  // loaded below that (the native side does not ask there).
+  private static boolean shadersUsed;
+
+  /** A RuntimeShader from AGSL text: its id, 0 when it does not compile. */
+  static int createShader(String src) {
+    if (Build.VERSION.SDK_INT < 33) return 0;
+    shadersUsed = true;
+    return NeuiShaders.create(src);
+  }
+
+  static void releaseShader(int id) {
+    if (shadersUsed) NeuiShaders.release(id);
+  }
+
+  /**
+   * The device-px translation of the canvas a replay starts on (a patch node
+   * draws in surface coordinates through translate(-bx, -by)). A shader op
+   * draws in device px, so it goes back to this with setMatrix + translate.
+   */
+  static int originX, originY;
+
+  /**
+   * Set when a replay met a shader op on a canvas that is not hardware
+   * accelerated (the frame was recorded for the GPU and went to software:
+   * the fallback switched in between). The op draws nothing; the target
+   * reports the frame dropped, and the next one is recorded with the CPU
+   * executor's images.
+   */
+  static boolean shaderMissed;
+
+  // Programs whose draw failed on a hardware canvas (NeuiShaders.draw): the
+  // native side takes them after the frame and keeps them on the CPU.
+  private static int[] failedShaders = new int[0];
+
+  private static void noteFailedShader(int id) {
+    for (int f : failedShaders) if (f == id) return;
+    failedShaders = java.util.Arrays.copyOf(failedShaders, failedShaders.length + 1);
+    failedShaders[failedShaders.length - 1] = id;
+  }
+
+  /** A sampler's bitmap id that was gone at a replay: the frame is not drawn. */
+  static void noteMissingBitmap(int id) {
+    shaderMissed = true;
+    noteFailedShader(-id);
+  }
+
+  /**
+   * The programs that failed since the last call (hwui_backend.cpp), and as
+   * negative numbers the bitmap ids that were gone.
+   */
+  static int[] takeFailedShaders() {
+    int[] f = failedShaders;
+    failedShaders = new int[0];
+    return f;
+  }
+
+  /** The largest sampler bitmap side the GPU path takes (0 below API 33). */
+  static int maxShaderBitmapSide() {
+    return Build.VERSION.SDK_INT >= 33 ? NeuiShaders.maxBitmapSide() : 0;
   }
 
   // ---- Fonts ----------------------------------------------------------------
@@ -244,7 +312,7 @@ public final class NeuiRenderer {
   // The fixed operands of each op (variable parts are checked where read);
   // -1 = not an op.
   private static final int[] OPERANDS = {
-    -1, 0, 0, 2, 1, 2, 4, 1, 5, 6, 7, 1, 2, 5, 1, 8, 4, 1, 0, 12,
+    -1, 0, 0, 2, 1, 2, 4, 1, 5, 6, 7, 1, 2, 5, 1, 8, 4, 1, 0, 12, 6,
   };
 
   private static boolean replayOps(Canvas c, int[] ops, int n, char[] text) {
@@ -378,6 +446,20 @@ public final class NeuiRenderer {
           stroke.setShader(null);
           break;
         case OP_BITMAP: i = bitmap(c, ops, i); break;
+        case OP_RUNTIME_SHADER: {
+          // id, x, y, w, h, count, count floats, samplers, 3 ints per sampler.
+          int count = ops[i + 5];
+          if (badCount(count, 1, i + 6, n - 1)) return false;
+          int samplers = ops[i + 6 + count];
+          if (samplers < 0 || samplers > 4 || badCount(samplers, 3, i + 7 + count, n)) return false;
+          if (!c.isHardwareAccelerated() || !shadersUsed) shaderMissed = true;
+          else if (!NeuiShaders.draw(c, ops, i, originX, originY)) {
+            shaderMissed = true;
+            noteFailedShader(ops[i]);
+          }
+          i += 7 + count + samplers * 3;
+          break;
+        }
         default:
           Log.e(TAG, "replay: unknown op " + op + " at " + (i - 1));
           return false;

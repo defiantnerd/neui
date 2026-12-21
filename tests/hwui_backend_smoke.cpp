@@ -356,7 +356,22 @@ void run_smoke()
       be->destroy_context(off);
     }
   }
-  check(be->create_shader_program == nullptr, "no GPU shader programs (CPU executor)");
+  // GPU shader programs (Stage 8): AGSL, and never into an off-screen
+  // context (a software Canvas) - the host draws the CPU executor's image
+  // there. The GPU path itself is tests/shader_gpu_smoke_android.cpp.
+  check(be->create_shader_program && be->destroy_shader_program && be->draw_shader_program &&
+            be->draw_shader_program_textured && be->shader_program_language &&
+            be->shader_program_language() == NEUI_SHADER_LANG_AGSL,
+        "GPU shader program slots, language AGSL");
+  check(be->create_shader_program(NEUI_SHADER_LANG_HLSL_D2D, "x", 1) == nullptr, "another language is refused");
+  {
+    const float k[8] = { 0, 0, 4, 4, 1, 0, 1, 0 };
+    be->begin_frame(ctx, 0xFF000000u);
+    // Any non-null program: the context is refused before the program is looked at.
+    int dummy = 0;
+    check(!be->draw_shader_program(ctx, &dummy, 0, 0, 4, 4, k, 8), "an off-screen context declines a GPU draw");
+    be->end_frame(ctx);
+  }
 
   // --- The path survives other draws (renderer.h: valid until begin_path). --
   be->begin_frame(ctx, 0xFF000000u);

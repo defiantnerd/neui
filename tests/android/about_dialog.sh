@@ -66,6 +66,18 @@ wait_frame() {   # title, seconds; prints the frame
   done
   return 1
 }
+stable_frame() {   # title; prints the frame once two reads 0.3 s apart agree (max 3 s)
+  local i=0 a b
+  a=$(window_frame "$1")
+  while [ "$i" -lt 10 ]; do
+    sleep 0.3
+    b=$(window_frame "$1")
+    [ "$a" = "$b" ] && { echo "$b"; return 0; }
+    a=$b; i=$((i + 1))
+  done
+  echo "$b"
+  return 1
+}
 wait_gone() {   # title, seconds
   local i=0
   while [ "$i" -lt $(($2 * 10)) ]; do
@@ -107,6 +119,9 @@ for round in 1 2; do
   wait_focus About 3; check $? "round $round: the About window has the focus"
   w=$(( $(echo "$fr" | awk '{print $3 - $1}') ))
   [ "$w" -eq "$(px 336)" ]; check $? "round $round: it is 336 dp wide ($w px)"
+  # The window manager can report the window before it reached its place
+  # (seen once: a frame 410 px above the centred one): tap where it settles.
+  fr=$(stable_frame About)
   read -r l t _ _ <<<"$fr"
   # OK: (116, 64) 80 x 28 in the dialog (no menubar: the client is the window).
   adb shell input tap $((l + $(px 156))) $((t + $(px 78))) </dev/null
@@ -127,6 +142,7 @@ fr=$(wait_frame About 5); check $? "About opens again after a Back close (the le
 wait_focus About 3
 sleep 0.5
 if [ -n "$fr" ]; then
+  fr=$(stable_frame About)
   read -r l t _ _ <<<"$fr"
   adb shell input tap $((l + $(px 156))) $((t + $(px 78))) </dev/null
   wait_gone About 5; check $? "and its OK closes it"

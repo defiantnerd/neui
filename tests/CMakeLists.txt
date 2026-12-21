@@ -75,6 +75,9 @@ target_compile_features(neui_tests PRIVATE cxx_std_17)
 # The QR encoder comes along because the compound paint walk
 # (widget_paint_compound.h, test_shader_layer.cpp) has a QR layer.
 target_link_libraries(neui_tests PRIVATE neui-shader neui-qrcodegen)
+if(ANDROID)
+  target_link_libraries(neui_tests PRIVATE log)   # shader_asset.h logs why a shader stays on the CPU
+endif()
 
 # iOS: the suite is a console-style program, but iOS only installs/launches app
 # bundles - give it a deterministic bundle id so CI can install it on a booted
@@ -563,6 +566,25 @@ if(ANDROID)
                      org.neui.tests.hwui_smoke/org.neui.test.HwuiSmoke
                      "${CMAKE_BINARY_DIR}/apk/neui_hwui_smoke/neui_hwui_smoke.apk")
     set_tests_properties(neui_hwui_smoke PROPERTIES TIMEOUT 120)
+  endif()
+
+  # GPU shaders (Stage 8): AGSL through the HWUI backend vs the CPU executor,
+  # read back from an ImageReader the frame's HardwareRenderer draws into.
+  add_library(neui_shader_gpu_smoke SHARED shader_gpu_smoke_android.cpp)
+  target_include_directories(neui_shader_gpu_smoke PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src
+                             ${PROJECT_SOURCE_DIR}/hosts/shared)
+  target_compile_features(neui_shader_gpu_smoke PRIVATE cxx_std_17)
+  target_link_libraries(neui_shader_gpu_smoke PRIVATE neui-backend-hwui neui-shader log)
+  neui_android_apk(neui_shader_gpu_smoke LIBRARY neui_shader_gpu_smoke
+    PACKAGE org.neui.tests.shader_gpu_smoke
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/ShaderGpuSmokeManifest.xml.in"
+    JAVA_SOURCES android/java/org/neui/test/ShaderGpuSmoke.java android/java/org/neui/ShaderSmokeSurface.java)
+  if(CMAKE_HOST_UNIX)
+    add_test(NAME neui_shader_gpu_smoke_android
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
+                     org.neui.tests.shader_gpu_smoke/org.neui.test.ShaderGpuSmoke
+                     "${CMAKE_BINARY_DIR}/apk/neui_shader_gpu_smoke/neui_shader_gpu_smoke.apk")
+    set_tests_properties(neui_shader_gpu_smoke_android PROPERTIES TIMEOUT 300)
   endif()
 
   # The app quitting by itself and relaunched right after: a test-only client

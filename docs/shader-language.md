@@ -332,7 +332,8 @@ same polynomials (§12).
 The usual `fract(sin(x) * 43758.5)` hash works, but `sin` of a large argument
 amplifies the last bit, so its result is identical on every CPU executor and
 only close on a GPU. The noise built-ins are **integer-exact**, so they match
-on every executor, GPU included (SM4 has integer operations).
+on every executor, GPU included (SM4 has integer operations; AGSL has none,
+so on Android a program that uses them runs on the CPU).
 
 **`float neui_hash(vec2 p)`** → [0, 1):
 
@@ -412,6 +413,12 @@ any order; the final division is the only rounding. Consequences:
   observable**: no operation reads float bits, and the output rule maps NaN to
   0. This matters because x86 and ARM generate NaNs with different bits.
 - **Division by zero** is IEEE: `x / 0` is ±inf, and `0 / 0` is NaN.
+- **On a GPU executor** NaN, infinity and denormals follow these rules only
+  as far as §12 says for that executor (Direct2D: denormals may be flushed;
+  Android: NaN, infinity and division by zero are made explicit by the
+  emitter, denormals are flushed to zero).
+  A shader that must not depend on that guards the operand (`sqrt(max(x,
+  0.0))`, `x / max(y, 1e-6)`, `pow(abs(x), y)`).
 
 ## 11. Entry point, pixel grid and output
 
@@ -529,6 +536,38 @@ moves.
   filter as the CPU (not the hardware's filtering, whose sub-texel precision
   varies): at most 1/255 from the CPU on a desktop GPU and on WARP, and a 1:1
   copy is exact there too.
+- **GPU executor (Android, AGSL, API 33+):** the same pixel program as an
+  Android `RuntimeShader` (`emit_agsl`). AGSL has no `precise`, and the GPU
+  compilers behind it run fast math (they fuse `a * b + c`, reassociate,
+  fold `x != x` to false, `x - x` to 0 and `x * 0.0` to 0, and their `sqrt`
+  of a negative and `x / 0` are not IEEE). So the emitter writes every
+  rounding operation through a barrier, `min(x, x + inf)` (the infinity from
+  a uniform), which the compiler cannot see through; tests NaN as
+  `|x| != min(|x|, inf)`; makes comparisons, `min`, `max` and the select
+  NaN-aware explicitly; computes `x / 0`, `0 / 0`, NaN operands and the root
+  of a negative as IEEE does; hides the literals 0 and 1 and the second of
+  two identical operands of `-`, `/` and `atan` behind the barrier, so
+  nothing is folded against a NaN or an infinity. Division and square root
+  are corrected towards the correctly rounded result by one Newton step from
+  the exact residual, for magnitudes in [1e-20, 1e30]; one step is not proven
+  correctly rounded for every operand, and outside that range the GPU's own
+  operation stands (a probe at magnitudes up to 2^70 differs in the last bits
+  on about 10 % of pixels). Measured on the emulator: bit-exact against the
+  CPU for every smoke shader, including the NaN and infinity cases of §10
+  (`pow` of a negative base, `acos` / `asin` out of range, `sqrt` of a
+  negative and comparisons on it, `log` of 0 or a negative, `x / 0`, `0 / 0`,
+  the sign of zero, `mod(x, 0)`, NaN through vectors, `min` / `max` with one
+  NaN operand in either order, infinities through `-`, `/`, `atan`, `sin`,
+  `exp`, `fract`, `mod`). **Not exact there:** denormals - the GPU flushes
+  them to zero, so a value that passes through the denormal range comes out
+  differently (a chain `t * 1e-30 * 1e-10 * 1e30 * 1e10` differs on almost
+  every pixel); and anything another device's compiler or hardware does
+  differently (only the emulator is measured; the barrier relies on the
+  hardware `min` of -inf and NaN being -inf). Programs using `neui_hash` /
+  `neui_noise` always run on the CPU there (AGSL has no integer bit
+  operations), and so do programs whose predicted first-use compile is too
+  long (`agsl_cost`; HWUI compiles inside the first frame that draws them);
+  logcat (tag `neui`) says which and why.
 
 ## 13. Limits
 

@@ -450,6 +450,13 @@ typedef struct neui_render_backend {
                                                  const float* constants, uint32_t count,
                                                  const neui_shader_texture_desc_t* tex, uint32_t tex_count);
 
+  // --- Shader program language (vtable-appended) --------------------------
+  //
+  // The NEUI_SHADER_LANG_* that create_shader_program takes. NULL on a
+  // backend with shader programs = NEUI_SHADER_LANG_HLSL_D2D (the only
+  // language before this slot existed).
+  int   (NEUI_ABI *shader_program_language)(void);
+
 } neui_render_backend_t;
 
 // Languages for create_shader_program. HLSL_D2D: an HLSL ps_4_0 pixel shader
@@ -459,6 +466,12 @@ typedef struct neui_render_backend {
 // program that samples reads `Texture2D t<i> : register(t<i>)` with Load,
 // one per sampler, bound by draw_shader_program_textured.
 #define NEUI_SHADER_LANG_HLSL_D2D 1
+
+// AGSL: an Android RuntimeShader program (API 33+), `half4 main(float2 xy)`
+// with xy in device pixels, 0 at the drawn rect's top-left; the constant
+// buffer is the uniform `float4 n_c[count / 4]`, the bitmaps of a program
+// that samples are `uniform shader n_t<i>` (see src/shader/nsl.h, emit_agsl).
+#define NEUI_SHADER_LANG_AGSL 2
 
 // The constant the backend multiplies its opacity into.
 #define NEUI_SHADER_OPACITY_INDEX 6

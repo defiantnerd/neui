@@ -143,6 +143,55 @@ bool gpu_constants(const Program& p, const Draw& d, float* out);
 // gpu_constants writes it.
 constexpr size_t k_gpu_opacity = 6;
 
+// emit_agsl() writes the same pixel program as AGSL for an Android
+// RuntimeShader (API 33+), `half4 main(float2 xy)`, drawn over the device
+// pixels placement() names with its local coordinates in device px, 0 at
+// their top-left (pixel centres at +0.5). Uniforms the backend sets per draw:
+//   float4 n_c[gpu_constant_count / 4]  the constant buffer gpu_constants fills,
+//                                    float i at n_c[i / 4][i % 4] (opacity at
+//                                    k_gpu_opacity, as above)
+//   float2 n_k                       (+infinity, NaN): AGSL has no literal for
+//                                    them; the infinity also drives the barrier
+//                                    that keeps the GPU compiler from fusing or
+//                                    reassociating (nsl_gpu.cpp)
+//   per sampler i:
+//     shader n_t<i>                  a BitmapShader over the bitmap (premultiplied
+//                                    RGBA bytes), nearest filtering, bound with
+//                                    setInputBuffer (no colour management); a 1 x 1
+//                                    transparent one when unbound
+//     float2 n_ts<i>                 the bitmap's size in texels; (0, 0) = unbound
+// The output is premultiplied, already rounded to 8 bits as the CPU rounds.
+// Empty when the program must stay on the CPU; agsl_cpu_reason() says why
+// (empty when it has an AGSL form): #pragma neui cpu_only, too many draw
+// values, integer bit operations (neui_hash / neui_noise), which AGSL cannot
+// express, or a program too large to compile without a long stall
+// (agsl_cost).
+std::string emit_agsl(const Program& p);
+std::string agsl_cpu_reason(const Program& p);
+
+// The predicted first-use compile time of the AGSL form, in microseconds of
+// the Android emulator's compiler (0 when the program has no GPU constants):
+// the operations of the program with every helper call expanded (the GPU
+// compiler inlines every function), each weighted by what it costs to compile
+// - barriers, NaN tests, selects, branches, uniform reads, texel reads,
+// samplers - fitted on cold compile times of 84 programs of 15 shapes
+// (plans/android-host.md, "Stage 8 results"). HWUI compiles a RuntimeShader on
+// its RenderThread inside the first frame that draws it, so this is a stall
+// of that frame (once per program text: the device's shader cache keeps it
+// across processes). Over k_agsl_max_cost the program stays on the CPU. The
+// limit keeps the cold first frame within 250 ms on the emulator for every
+// shape measured (the slowest under it: 245 ms); compile time grows faster
+// than linearly with size, so a program far outside the measured shapes can
+// still take longer. Other GPUs' compilers are not measured.
+size_t agsl_cost(const Program& p);
+constexpr size_t k_agsl_max_cost = 210000;
+// The AGSL form whatever its cost (cold-compile measurements only; hosts use
+// emit_agsl). Empty only when the program has no AGSL form at all.
+std::string agsl_text(const Program& p);
+// Draw values an AGSL program takes: 192 float4 uniforms (GLES 2 guarantees
+// 224 fragment uniform vectors; the rest is left to Skia's own uniforms).
+constexpr size_t k_agsl_max_constants = 192 * 4;
+
 // Scales a coarse image up (a layer below resolution 1): the w x h
 // premultiplied BGRA8 texels `src` (rows of w * 4 bytes) cover px
 // [sx, sx + w) x [sy, sy + h) of a grid r / 65536 (below 1) times as dense as

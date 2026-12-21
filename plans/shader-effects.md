@@ -518,6 +518,19 @@ layer and `draw`.
 **Linux: CPU only, permanently.** This is consistent with the Cairo design
 decision.
 
+**Android (HWUI, API 33+): AGSL, added by the Android port** (not planned
+here; `plans/android-host.md`, "Stage 8 results"). `nsl::emit_agsl` writes
+the pixel program for an `android.graphics.RuntimeShader`; the HWUI backend
+draws it as one op of its command buffer. AGSL has no integer bit operations,
+so programs using `neui_hash` / `neui_noise` stay on the CPU
+(`nsl::agsl_cpu_reason`), and so do programs whose predicted first-use
+compile is too long (`nsl::agsl_cost`; HWUI compiles inside the first frame).
+The emitter puts a `min(x, x + inf)` barrier on every rounding operation
+(the GPU compilers there fuse and reassociate), handles NaN, division by
+zero and negative roots explicitly, and corrects division and square root;
+the result measured bit-exact against the CPU on the emulator, denormals
+excepted.
+
 ### Backend ABI (vtable-append, every slot nullable)
 
 As implemented in phase 4 (`include/neui/d/renderer.h`):
@@ -531,6 +544,11 @@ bool  (*draw_shader_program)(neui_render_ctx_t, void* program,
 #define NEUI_SHADER_LANG_HLSL_D2D 1
 #define NEUI_SHADER_OPACITY_INDEX 6   // the backend multiplies its alpha in
 ```
+
+Appended later: `draw_shader_program_textured` (phase 9) and
+`int (*shader_program_language)(void)` with `NEUI_SHADER_LANG_AGSL 2` (the
+Android port; NULL = HLSL_D2D), so the host emits the language the backend
+compiles.
 
 The backend only compiles emitted text and draws. It never sees `.nsl`. No
 `shader_caps`: a null `create_shader_program` result says the same, per

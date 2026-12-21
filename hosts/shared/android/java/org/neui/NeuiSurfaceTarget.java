@@ -103,6 +103,13 @@ public final class NeuiSurfaceTarget {
    */
   static volatile boolean testTrackRects, testFreshTree;
 
+  /**
+   * Test hook (tests/android ShaderGpuSmoke; never set by the glue): the
+   * renderer is made translucent, so a frame drawn into an ImageReader keeps
+   * its alpha and can be compared byte for byte, premultiplied.
+   */
+  static volatile boolean testTranslucent;
+
   // HWUI reporting a lost surface this many frames in a row, while the
   // Surface itself says it is valid, is taken as a GPU path that does not work.
   private static final int LOST_SURFACE_LIMIT = 3;
@@ -348,6 +355,7 @@ public final class NeuiSurfaceTarget {
     // Recorded outside the lock: a RenderNode is not tied to the surface.
     long t0 = System.nanoTime();
     boolean ok;
+    NeuiRenderer.shaderMissed = false;
     try {
       RecordingCanvas c = base.beginRecording(w, h);
       try {
@@ -368,6 +376,14 @@ public final class NeuiSurfaceTarget {
       patchLive[i] = false;
       ++emptied;
     }
+    if (NeuiRenderer.shaderMissed) {
+      // A shader draw could not be recorded (NeuiShaders.draw): the frame is
+      // incomplete, so it is not synced - nothing incomplete reaches the
+      // screen. Reported dropped: the next frame is full, and the native side
+      // keeps the program that failed on the CPU from then on.
+      NeuiRenderer.shaderMissed = false;
+      return PRESENT_DROPPED;
+    }
     if (testDropRecorded > 0) { --testDropRecorded; return PRESENT_DROPPED; }
     if (destroyPending) return PRESENT_DROPPED;
     synchronized (lock) {
@@ -375,6 +391,7 @@ public final class NeuiSurfaceTarget {
       try {
         if (renderer == null) {
           renderer = new HardwareRenderer();
+          if (testTranslucent) renderer.setOpaque(false);
           liveRenderers.incrementAndGet();
           renderer.setContentRoot(root);
           rebind = true;
@@ -487,7 +504,15 @@ public final class NeuiSurfaceTarget {
       RecordingCanvas c = node.beginRecording(bw, bh);
       try {
         c.translate(-bx, -by);
-        ok = replayClipped(c, ops, n, text, patch, nr);
+        NeuiRenderer.originX = -bx;
+        NeuiRenderer.originY = -by;
+        NeuiRenderer.shaderMissed = false;
+        try {
+          ok = replayClipped(c, ops, n, text, patch, nr);
+        } finally {
+          NeuiRenderer.originX = 0;
+          NeuiRenderer.originY = 0;
+        }
         lastHardware = c.isHardwareAccelerated();
       } finally {
         node.endRecording();
@@ -498,6 +523,12 @@ public final class NeuiSurfaceTarget {
     }
     long t1 = System.nanoTime();
     if (!ok) { loseRetained(); return PRESENT_FAILED; }
+    if (NeuiRenderer.shaderMissed) {
+      // As in present: an incomplete patch is not synced.
+      NeuiRenderer.shaderMissed = false;
+      loseRetained();
+      return PRESENT_DROPPED;
+    }
     int emptied = 0;
     for (int i = 0; i < MAX_PATCHES; ++i) {
       if (i == slot || (mask & (1 << i)) == 0 || !patchLive[i]) continue;
@@ -604,6 +635,7 @@ public final class NeuiSurfaceTarget {
     }
     long t0 = System.nanoTime();
     boolean ok;
+    NeuiRenderer.shaderMissed = false;
     if (patch == null) {
       int save = backingCanvas.save();
       try {
@@ -643,6 +675,15 @@ public final class NeuiSurfaceTarget {
       }
     }
     long t1 = System.nanoTime();
+    if (NeuiRenderer.shaderMissed) {
+      // Recorded for the GPU, replayed in software (the fallback came in
+      // between): its GPU shaders are missing, so the frame is not posted at
+      // all. Reported dropped - the next frame is full, with the CPU
+      // executor's images. (The backing holds the incomplete frame, but the
+      // retained content is already invalid, so it is replaced in full.)
+      NeuiRenderer.shaderMissed = false;
+      return PRESENT_DROPPED;
+    }
     Canvas c;
     try {
       if (patch != null) {
@@ -721,6 +762,20 @@ public final class NeuiSurfaceTarget {
 
   boolean lastFrameHardware() {
     return lastHardware;
+  }
+
+  /**
+   * Whether the frame being recorded goes to the GPU path, so its shader
+   * draws may be RuntimeShaders (Stage 8). Asked by the native side once a
+   * frame, at its first shader draw; the software path (forced, or the
+   * fallback) gets the CPU executor's images. A fallback that happens after
+   * the answer is caught at the replay (NeuiRenderer.shaderMissed), and so
+   * is a stale read here: no lock (the neui thread writes `software`, and a
+   * new surface generation only ever turns the GPU path back on), so this
+   * costs nothing against a surfaceDestroyed waiting for the lock.
+   */
+  boolean shadersOnGpu() {
+    return !(forceSoftware || (software && softwareGeneration == generation));
   }
 
   /** The frame's render context is going: drop the renderer, keep the surface. */

@@ -44,6 +44,12 @@
 //     patch_pool_android.h decides which node; org.neui.NeuiSurfaceTarget
 //     records and draws it). Anything that leaves the retained content in
 //     doubt makes the next frame full.
+//   - GPU shaders (Stage 8, API 33+): a .nsl program arrives as AGSL
+//     (NEUI_SHADER_LANG_AGSL) and becomes one RuntimeShader on the Java side
+//     (org.neui.NeuiShaders); a draw is one op with its uniforms, replayed in
+//     device px into base or a patch node like any other op. Off-screen
+//     contexts, the software path and NEUI_ANDROID_SHADERS=cpu decline them,
+//     and the host draws the CPU executor's image.
 //
 // All coordinates are logical px (1 logical px = 1 dp); colours 0xAARRGGBB;
 // bitmaps arrive as premultiplied BGRA8, which is what ARGB_8888 holds with R
@@ -59,6 +65,7 @@
 // Partial repaint: the patch-node bookkeeping (Tier-1 tested).
 #include "../../hosts/shared/android/patch_pool_android.h"
 
+#include <android/api-level.h>
 #include <android/bitmap.h>
 #include <android/log.h>
 
@@ -84,6 +91,7 @@ namespace
     OP_TEXT = 10, OP_PATH = 11, OP_FILL_PATH = 12, OP_STROKE_STYLE = 13,
     OP_STROKE_PATH = 14, OP_GRADIENT = 15, OP_FILL_RECT_SHADER = 16,
     OP_FILL_PATH_SHADER = 17, OP_STROKE_PATH_SHADER = 18, OP_BITMAP = 19,
+    OP_RUNTIME_SHADER = 20,
   };
   enum : int32_t { V_MOVE = 1, V_LINE = 2, V_QUAD = 3, V_CUBIC = 4, V_CLOSE = 5 };
 
@@ -110,6 +118,11 @@ namespace
   jmethodID m_release_render  = nullptr; // NeuiSurfaceTarget.releaseRenderer()V
   jmethodID m_can_patch       = nullptr; // NeuiSurfaceTarget.canPatch(II)I
   jmethodID m_present_patch   = nullptr; // NeuiSurfaceTarget.presentPatch([II[CJ[II)I
+  jmethodID m_create_shader   = nullptr; // NeuiRenderer.createShader(Ljava/lang/String;)I
+  jmethodID m_release_shader  = nullptr; // NeuiRenderer.releaseShader(I)V
+  jmethodID m_shaders_on_gpu  = nullptr; // NeuiSurfaceTarget.shadersOnGpu()Z
+  jmethodID m_take_failed     = nullptr; // NeuiRenderer.takeFailedShaders()[I
+  jmethodID m_max_tex_side    = nullptr; // NeuiRenderer.maxShaderBitmapSide()I
   bool g_jni_ok = false;
 
   int64_t g_vsync_ns = 0;
@@ -328,7 +341,15 @@ namespace
     int32_t                      frame_gen = -1;
     std::vector<int32_t>         patch;   // the plan as presentPatch reads it
     jintArray  j_patch = nullptr; jsize j_patch_cap = 0;
+
+    // GPU shader programs (Stage 8): whether this frame's replay goes to the
+    // GPU path, asked once per frame at its first shader draw.
+    int8_t shader_gpu = -1;   // -1 = not asked yet this frame
+    bool   frame_shaders = false;   // this frame has GPU shader draws
   };
+
+  void begin_texture_frame();
+  void take_failed_shaders(JNIEnv* e);
 
   // NEUI_ANDROID_PATCHES=<n>: the pool size, 0 = no partial frames (an A/B
   // switch that leaves the host's culling alone, unlike
@@ -429,13 +450,26 @@ namespace
     failed(e);
   }
 
+  // The same for a GPU shader program destroyed mid-frame (Stage 8).
+  std::vector<int32_t>& deferred_shaders()
+  {
+    static auto* v = new std::vector<int32_t>();
+    return *v;
+  }
+
   void flush_deferred_bitmaps()
   {
     if (g_frames_open > 0) return;
     auto& v = deferred_bitmaps();
-    if (v.empty() && !g_prune_fonts) return;
+    auto& sh = deferred_shaders();
+    if (v.empty() && sh.empty() && !g_prune_fonts) return;
     JNIEnv* e = env();
     if (!e) return;
+    for (int32_t id : sh) {
+      e->CallStaticVoidMethod(g_renderer, m_release_shader, id);
+      failed(e);
+    }
+    sh.clear();
     if (g_prune_fonts) {
       e->CallStaticVoidMethod(g_renderer, m_drop_fonts, g_font_floor);
       failed(e);
@@ -661,6 +695,9 @@ namespace
     st->pending_plan = neui_detail::PatchPool::Plan{};
     st->ops.clear();
     st->text.clear();
+    st->shader_gpu = -1;
+    st->frame_shaders = false;
+    if (!st->offscreen) begin_texture_frame();
     st->alpha_stack.clear();
     st->font_stack.clear();
     st->cur = Mat();
@@ -769,6 +806,7 @@ namespace
         }
       }
     }
+    if (st->frame_shaders && e) take_failed_shaders(e);
     if (!st->offscreen) {
       // What the Java side's tree holds now. Only a presented frame moves the
       // pool on; any other outcome - dropped after it was recorded, no
@@ -1102,7 +1140,7 @@ namespace
   }
 
   // A new ARGB_8888 Bitmap (local reference), optionally filled from BGRA.
-  jobject new_java_bitmap(JNIEnv* e, uint32_t w, uint32_t h, const uint8_t* bgra)
+  jobject new_java_bitmap(JNIEnv* e, uint32_t w, uint32_t h, const uint8_t* bgra, size_t src_stride = 0)
   {
     jobject bmp = e->CallStaticObjectMethod(g_renderer, m_create_bitmap,
                                             static_cast<jint>(w), static_cast<jint>(h));
@@ -1116,7 +1154,8 @@ namespace
         e->DeleteLocalRef(bmp);
         return nullptr;
       }
-      swap_rb_rows(bgra, static_cast<size_t>(w) * 4u, static_cast<uint8_t*>(px), info.stride, w, h);
+      swap_rb_rows(bgra, src_stride ? src_stride : static_cast<size_t>(w) * 4u, static_cast<uint8_t*>(px),
+                   info.stride, w, h);
       AndroidBitmap_unlockPixels(e, bmp);
     }
     return bmp;
@@ -1502,6 +1541,279 @@ namespace
     return true;
   }
 
+  // ---- GPU shader programs (Stage 8: AGSL through RuntimeShader, API 33+) ----
+  //
+  // The host emits each .nsl program as AGSL (src/shader/nsl.h, emit_agsl);
+  // the Java side makes one RuntimeShader per program (org.neui.NeuiShaders)
+  // and a draw is one op in the command buffer: the program, the device rect,
+  // the constant buffer and the bitmaps of its samplers. The replay sets the
+  // uniforms and draws the rect in device px on the hardware canvas, so a
+  // full frame records it into base and a partial one into its patch node
+  // like any other op. A display list keeps HWUI's own reference to the
+  // shader it recorded (Skia's immutable shader object, with the uniforms of
+  // that draw), so destroying a program - or its Java object being dropped -
+  // never pulls it from under a retained node, as with bitmaps.
+  //
+  // GPU only where the result is exact enough to be used: never into an
+  // off-screen context (a software Canvas), never while the target draws in
+  // software (the fallback, NEUI_ANDROID_RENDER=software), never below API 33,
+  // and not with NEUI_ANDROID_SHADERS=cpu (an A/B switch, read once). Each of
+  // these declines the program or the draw, and the host draws the CPU
+  // executor's image instead, as before.
+
+  struct HwProgram
+  {
+    int32_t id = 0;
+  };
+
+  bool shaders_allowed()
+  {
+    static const bool ok = [] {
+      if (android_get_device_api_level() < 33) return false;
+      const char* v = std::getenv("NEUI_ANDROID_SHADERS");
+      if (v && (std::strcmp(v, "cpu") == 0 || std::strcmp(v, "0") == 0)) {
+        __android_log_print(ANDROID_LOG_INFO, k_tag, "GPU shaders off (NEUI_ANDROID_SHADERS=%s)", v);
+        return false;
+      }
+      return true;
+    }();
+    return ok;
+  }
+
+  void* hw_create_shader_program(int lang, const char* src, size_t len)
+  {
+    if (lang != NEUI_SHADER_LANG_AGSL || !src || !len || !g_jni_ok || !shaders_allowed()) return nullptr;
+    JNIEnv* e = env();
+    if (!e) return nullptr;
+    LocalFrame lf(e, 4);
+    const std::string text(src, len);
+    jstring js = new_jstring(e, text.c_str());
+    if (!js) return nullptr;
+    const jint id = e->CallStaticIntMethod(g_renderer, m_create_shader, js);
+    if (failed(e) || id <= 0) return nullptr;
+    auto* p = new HwProgram();
+    p->id = id;
+    return p;
+  }
+
+  std::unordered_map<int32_t, bool>& broken_shaders();
+
+  void hw_destroy_shader_program(void* program)
+  {
+    auto* p = static_cast<HwProgram*>(program);
+    if (!p) return;
+    broken_shaders().erase(p->id);
+    if (g_frames_open > 0) {
+      deferred_shaders().push_back(p->id);
+    } else if (JNIEnv* e = env()) {
+      e->CallStaticVoidMethod(g_renderer, m_release_shader, p->id);
+      failed(e);
+    }
+    delete p;
+  }
+
+  int hw_shader_program_language(void) { return NEUI_SHADER_LANG_AGSL; }
+
+  // Bitmaps for samplers, one per content id, kept within a byte budget
+  // (least recently used go first, never one a frame being recorded uses:
+  // g_tex_frame_start is the stamp of the newest window frame's start, so a
+  // frame whose bitmaps together pass the budget keeps them all and the
+  // cache shrinks back afterwards). A bitmap with content id 0 is made for one
+  // draw and released after the frame (deferred_bitmaps). Dropping a bitmap
+  // never pulls it from under a display list (Stage 0, item 5). The backend
+  // is not told when an asset goes, so a released bitmap's upload stays until
+  // the budget evicts it: at most 32 MiB of stale bitmaps.
+  struct TexEntry { int32_t id; size_t bytes; uint64_t stamp; };
+  std::unordered_map<uint64_t, TexEntry>& tex_cache()
+  {
+    static auto* m = new std::unordered_map<uint64_t, TexEntry>();
+    return *m;
+  }
+  size_t   g_tex_bytes = 0;
+  uint64_t g_tex_stamp = 0;
+  uint64_t g_tex_frame_start = 0;
+  constexpr size_t k_tex_budget = size_t(32) << 20;
+
+  void begin_texture_frame() { g_tex_frame_start = ++g_tex_stamp; }
+
+  void release_bitmap_id(int32_t id)
+  {
+    if (g_frames_open > 0) deferred_bitmaps().push_back(id);
+    else if (JNIEnv* e = env()) release_bitmap_now(e, id);
+  }
+
+  void tex_evict()
+  {
+    auto& m = tex_cache();
+    while (g_tex_bytes > k_tex_budget) {
+      auto victim = m.end();
+      for (auto it = m.begin(); it != m.end(); ++it)
+        if (it->second.stamp < g_tex_frame_start && (victim == m.end() || it->second.stamp < victim->second.stamp))
+          victim = it;
+      if (victim == m.end()) return;
+      g_tex_bytes -= victim->second.bytes;
+      release_bitmap_id(victim->second.id);
+      m.erase(victim);
+    }
+  }
+
+  // The largest sampler bitmap side the hardware canvas takes (asked once).
+  int max_tex_side(JNIEnv* e)
+  {
+    static int side = -1;
+    if (side < 0) {
+      side = e->CallStaticIntMethod(g_renderer, m_max_tex_side);
+      if (failed(e)) side = 0;
+    }
+    return side;
+  }
+
+  // The Java bitmap id for a sampler's bitmap; 0 = unbound. `failed_out`
+  // when it could not be made (or is larger than the GPU takes): the draw is
+  // then refused and the CPU draws the shader.
+  int32_t tex_bitmap(JNIEnv* e, const neui_shader_texture_desc_t& d, bool& failed_out)
+  {
+    if (!d.bgra || d.width_px == 0 || d.height_px == 0 || d.stride < static_cast<size_t>(d.width_px) * 4u) return 0;
+    const int side = max_tex_side(e);
+    if (side <= 0 || d.width_px > static_cast<uint32_t>(side) || d.height_px > static_cast<uint32_t>(side)) {
+      failed_out = true;
+      return 0;
+    }
+    auto& m = tex_cache();
+    if (d.content_id) {
+      auto it = m.find(d.content_id);
+      if (it != m.end()) {
+        it->second.stamp = ++g_tex_stamp;
+        return it->second.id;
+      }
+    }
+    LocalFrame lf(e, 4);
+    jobject bmp = new_java_bitmap(e, d.width_px, d.height_px, d.bgra, d.stride);
+    if (!bmp) { failed_out = true; return 0; }
+    const jint id = e->CallStaticIntMethod(g_renderer, m_register_bitmap, bmp);
+    if (failed(e) || id <= 0) { failed_out = true; return 0; }
+    if (!d.content_id) {
+      deferred_bitmaps().push_back(id);   // this frame only
+      return id;
+    }
+    const size_t bytes = static_cast<size_t>(d.width_px) * d.height_px * 4u;
+    m.emplace(d.content_id, TexEntry{ id, bytes, ++g_tex_stamp });
+    g_tex_bytes += bytes;
+    tex_evict();
+    return id;
+  }
+
+  // Programs whose draw the Java side could not record (NeuiShaders.draw):
+  // kept on the CPU while they live. The frame that met them was not
+  // presented (the target reported it dropped), so the platform repaints it -
+  // with the CPU executor's image for these. An entry goes with its program
+  // (hw_destroy_shader_program), so the set holds at most one entry per live
+  // program.
+  std::unordered_map<int32_t, bool>& broken_shaders()
+  {
+    static auto* m = new std::unordered_map<int32_t, bool>();
+    return *m;
+  }
+
+  void take_failed_shaders(JNIEnv* e)
+  {
+    LocalFrame lf(e, 2);
+    auto arr = static_cast<jintArray>(e->CallStaticObjectMethod(g_renderer, m_take_failed));
+    if (failed(e) || !arr) return;
+    const jsize n = e->GetArrayLength(arr);
+    std::vector<jint> ids(static_cast<size_t>(n));
+    if (n) e->GetIntArrayRegion(arr, 0, n, ids.data());
+    for (jint id : ids) {
+      if (id < 0) {
+        // A sampler bitmap that was gone at the replay: forget its upload
+        // (the next frame makes it again); the program is not to blame.
+        auto& m = tex_cache();
+        for (auto it = m.begin(); it != m.end(); ++it)
+          if (it->second.id == -id) {
+            g_tex_bytes -= it->second.bytes;
+            m.erase(it);
+            break;
+          }
+        continue;
+      }
+      if (!broken_shaders()[id])
+        __android_log_print(ANDROID_LOG_WARN, k_tag, "GPU shader program %d failed to draw: on the CPU from now on",
+                            static_cast<int>(id));
+      broken_shaders()[id] = true;
+    }
+  }
+
+  // Whether this frame's shader draws may go to the GPU (asked once a frame).
+  bool shader_frame_gpu(HwCtx* st)
+  {
+    if (st->offscreen || !st->target || !st->in_frame) return false;
+    if (st->shader_gpu < 0) {
+      JNIEnv* e = env();
+      bool gpu = false;
+      if (e) {
+        gpu = e->CallBooleanMethod(st->target, m_shaders_on_gpu) == JNI_TRUE;
+        if (failed(e)) gpu = false;
+      }
+      st->shader_gpu = gpu ? 1 : 0;
+    }
+    return st->shader_gpu == 1;
+  }
+
+  // OP_RUNTIME_SHADER: program id, device x, y, w, h, constant count, the
+  // constants (opacity folded in), sampler count, then per sampler its
+  // bitmap id (0 = unbound) and size in texels.
+  bool emit_shader_draw(neui_render_ctx_t raw, void* program, int32_t x, int32_t y, uint32_t w, uint32_t h,
+                        const float* constants, uint32_t count, const neui_shader_texture_desc_t* tex,
+                        uint32_t tex_count)
+  {
+    auto* st = static_cast<HwCtx*>(raw);
+    auto* p = static_cast<HwProgram*>(program);
+    if (!st || !p || !constants || count <= NEUI_SHADER_OPACITY_INDEX || w == 0 || h == 0 ||
+        w > 16384 || h > 16384 || tex_count > 4 || (tex_count && !tex))
+      return false;
+    if (!shader_frame_gpu(st)) return false;
+    if (!broken_shaders().empty()) {
+      auto it = broken_shaders().find(p->id);
+      if (it != broken_shaders().end() && it->second) return false;
+    }
+    JNIEnv* e = env();
+    if (!e) return false;
+    int32_t ids[4] = { 0, 0, 0, 0 };
+    bool bad = false;
+    for (uint32_t i = 0; i < tex_count; ++i) ids[i] = tex_bitmap(e, tex[i], bad);
+    if (bad) return false;
+    st->frame_shaders = true;
+    auto& ops = st->ops;
+    ops.push_back(OP_RUNTIME_SHADER);
+    ops.push_back(p->id);
+    ops.push_back(x); ops.push_back(y);
+    ops.push_back(static_cast<int32_t>(w)); ops.push_back(static_cast<int32_t>(h));
+    ops.push_back(static_cast<int32_t>(count));
+    const float a = current_alpha(st);
+    for (uint32_t i = 0; i < count; ++i)
+      put_f(ops, i == NEUI_SHADER_OPACITY_INDEX ? constants[i] * a : constants[i]);
+    ops.push_back(static_cast<int32_t>(tex_count));
+    for (uint32_t i = 0; i < tex_count; ++i) {
+      ops.push_back(ids[i]);
+      ops.push_back(ids[i] ? static_cast<int32_t>(tex[i].width_px) : 0);
+      ops.push_back(ids[i] ? static_cast<int32_t>(tex[i].height_px) : 0);
+    }
+    return true;
+  }
+
+  bool hw_draw_shader_program(neui_render_ctx_t raw, void* program, int32_t x, int32_t y, uint32_t w,
+                              uint32_t h, const float* constants, uint32_t count)
+  {
+    return emit_shader_draw(raw, program, x, y, w, h, constants, count, nullptr, 0);
+  }
+
+  bool hw_draw_shader_program_textured(neui_render_ctx_t raw, void* program, int32_t x, int32_t y, uint32_t w,
+                                       uint32_t h, const float* constants, uint32_t count,
+                                       const neui_shader_texture_desc_t* tex, uint32_t tex_count)
+  {
+    return emit_shader_draw(raw, program, x, y, w, h, constants, count, tex, tex_count);
+  }
+
   neui_render_backend_t g_backend = {
     NEUI_VERSION,
     hw_create_context,
@@ -1553,8 +1865,11 @@ namespace
     hw_push_font_styled,
     hw_set_frame_damage,
     hw_get_device_transform,
-    // No GPU shader programs: shaders run on the CPU executor and arrive as
-    // bitmaps, as on Cairo / Canvas 2D (AGSL is Stage 8).
+    hw_create_shader_program,
+    hw_destroy_shader_program,
+    hw_draw_shader_program,
+    hw_draw_shader_program_textured,
+    hw_shader_program_language,
   };
 
   jclass global_class(JNIEnv* e, const char* name)
@@ -1603,10 +1918,16 @@ namespace
     m_release_render  = method(e, g_target, "releaseRenderer", "()V");
     m_can_patch       = method(e, g_target, "canPatch", "(II)I");
     m_present_patch   = method(e, g_target, "presentPatch", "([II[CJ[II)I");
+    m_create_shader   = static_method(e, g_renderer, "createShader", "(Ljava/lang/String;)I");
+    m_release_shader  = static_method(e, g_renderer, "releaseShader", "(I)V");
+    m_shaders_on_gpu  = method(e, g_target, "shadersOnGpu", "()Z");
+    m_take_failed     = static_method(e, g_renderer, "takeFailedShaders", "()[I");
+    m_max_tex_side    = static_method(e, g_renderer, "maxShaderBitmapSide", "()I");
     g_jni_ok = m_create_bitmap && m_register_bitmap && m_release_bitmap && m_define_font &&
                m_measure && m_metrics && m_register_font && m_unregister_font && m_drop_fonts &&
                m_replay_bitmap && m_present && m_last_hw && m_release_render &&
-               m_can_patch && m_present_patch;
+               m_can_patch && m_present_patch && m_create_shader && m_release_shader && m_shaders_on_gpu &&
+               m_take_failed && m_max_tex_side;
     if (!g_jni_ok)
       __android_log_print(ANDROID_LOG_ERROR, k_tag,
                           "HWUI backend: the org.neui Java glue is missing from the APK");

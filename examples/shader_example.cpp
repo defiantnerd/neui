@@ -16,8 +16,9 @@
 //   * A knob from a JSON component with an inline shader and a fallback disc.
 //   * A CUSTOMDRAW panel drawn with shader_api->draw; the first live knob
 //     drives its `t`.
-//   * A checkbox for set_gpu: where the renderer has a GPU path (Direct2D),
-//     the live row runs on the GPU by default; unticked, on the CPU.
+//   * A checkbox for set_gpu: where the renderer has a GPU path (Direct2D;
+//     Android 13+ through AGSL), the live row runs on the GPU by default;
+//     unticked, on the CPU.
 // Animated, on the session's animation clock:
 //   * A panel whose compound SHADER layer reads neui_time and sets no "time":
 //     it animates by itself.
