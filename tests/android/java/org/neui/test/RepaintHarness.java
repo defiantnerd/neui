@@ -226,6 +226,7 @@ public final class RepaintHarness extends Instrumentation {
 
   private void stepOn(String what, String cmd, boolean expectPartial, Object target, SvSource sv)
       throws Exception {
+    checkPrevBase(target);
     long f0 = stat(target, "statFull"), p0 = stat(target, "statPartial");
     clearRects(target);
     send(cmd);
@@ -270,12 +271,37 @@ public final class RepaintHarness extends Instrumentation {
       pending.add(new Pending(what, surf, diffPixels(a, b), a, b));
     }
     crcs.add(what + " " + crc(b));
-    prevFull = b;
-    prevSurf = surf;
+    keepPrev(b, surf, target);
   }
 
   private Bitmap prevFull;
   private String prevSurf = "";
+  private Object prevTarget;
+  private long prevFrames;
+
+  // The last full repaint's copy is the base the outside-damage check compares
+  // with; it holds only while its target presents nothing else before the
+  // next step (a slow emulator relaid the frame out between two steps once:
+  // the window's insets changed, 550617 px moved).
+  private void keepPrev(Bitmap b, String surf, Object target) {
+    prevFull = b;
+    prevSurf = surf;
+    prevTarget = target;
+    prevFrames = frames(target);
+  }
+
+  private void checkPrevBase(Object target) {
+    if (prevFull == null || (prevTarget == target && frames(target) == prevFrames)) return;
+    // (Another target's copy is no base either; outsideDamage compares
+    // surfaces too, so only this case needs saying.)
+    if (prevTarget == target)
+      say("  (frames since the last full repaint's copy: no base for this step's outside-damage check)");
+    prevFull = null;
+  }
+
+  private static long frames(Object target) {
+    return stat(target, "statFull") + stat(target, "statPartial");
+  }
 
   // Software rendering is exact: no pixel may differ. On the GPU (HWUI over
   // Skia) the same display list is not always rasterised to the same pixels:
@@ -426,7 +452,7 @@ public final class RepaintHarness extends Instrumentation {
       save(before, "fresh-" + seq + "-before.png");
       save(fresh, "fresh-" + seq + "-fresh.png");
     }
-    prevFull = fresh;
+    keepPrev(fresh, prevSurf, mainTarget());
   }
 
   private void setStaticBool(String field, boolean v) throws Exception {
@@ -572,6 +598,7 @@ public final class RepaintHarness extends Instrumentation {
 
   private void chain(String what, String... cmds) throws Exception {
     Object target = mainTarget();
+    checkPrevBase(target);
     long p0 = stat(target, "statPartial"), f0 = stat(target, "statFull");
     maxLive = 0;
     clearRects(target);
@@ -621,8 +648,7 @@ public final class RepaintHarness extends Instrumentation {
       }
     }
     crcs.add(what + " " + crc(b));
-    prevFull = b;
-    prevSurf = surf;
+    keepPrev(b, surf, target);
   }
 
   // Every cell in turn, each compared on its own (so each partial frame lands
@@ -647,10 +673,12 @@ public final class RepaintHarness extends Instrumentation {
 
   private void surfaceLoss() throws Exception {
     step("before Home", "set 8 90", true);
-    final long fullAtHome = stat(mainTarget(), "statFull");
     shell("input keyevent KEYCODE_HOME");
     prevFull = null;
-    check(waitFor(() -> !surfaceValid(activity), 5000), "Home: the surface went");
+    // Gone for real: no longer the resumed Activity, and no surface. (On a
+    // one-core emulator the surface went, came back and went again before
+    // the Activity stopped.)
+    check(waitFor(() -> !surfaceValid(activity) && !resumedIsClient(), 8000), "Home: the surface went");
     // A change while there is no surface: painted when it is back.
     send("set 8 91");
     SystemClock.sleep(400);
@@ -658,13 +686,17 @@ public final class RepaintHarness extends Instrumentation {
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
     getContext().startActivity(back);
     waitForIdleSync();
-    check(waitFor(() -> surfaceValid(currentActivity()), 5000), "return: the surface is back");
-    // The frame that repaints the returned surface is a full one; the next
-    // step must not catch it (a 2-core software-GL emulator presented it more
-    // than 500 ms after the surface was back).
+    // Back for real before the next step: the resumed Activity, with the
+    // window focus and a surface, and the glue's retained content presented on
+    // that very surface (a full frame on its generation). A surface that is
+    // valid for a moment is not enough: on a slow emulator the Activity went
+    // away once more after it, and the step then caught that return's full
+    // frames (1 or 2 of them instead of its partial one).
+    check(waitFor(() -> backForReal(), 10000), "return: the client is resumed and focused, with a surface");
     final Object rt = mainTarget();
-    check(waitFor(() -> stat(rt, "statFull") > fullAtHome, 5000), "return: a full frame repaints the surface");
+    check(waitFor(() -> retainedOnSurface(rt), 5000), "return: a full frame repaints the new surface");
     settle(rt);
+    check(backForReal() && retainedOnSurface(rt), "return: still back after the frames settled");
     step("after return", "set 8 92", true);
     step("after return, again", "set 9 93", true);
   }
@@ -946,6 +978,34 @@ public final class RepaintHarness extends Instrumentation {
 
   private static SurfaceView surfaceView(Activity a) {
     return a == null ? null : find(a.getWindow().getDecorView());
+  }
+
+  private boolean backForReal() {
+    Activity a = currentActivity();
+    return a != null && resumedIsClient() && a.hasWindowFocus() && surfaceValid(a);
+  }
+
+  private boolean resumedIsClient() {
+    try {
+      for (String l : shell("dumpsys activity activities").split("\n"))
+        if (l.contains("ResumedActivity") && l.contains(PKG + "/")) return true;
+    } catch (Exception e) { /* none */ }
+    return false;
+  }
+
+  // The glue holds content presented on its current surface (a full frame on
+  // that surface's generation, and every frame since presented).
+  private static boolean retainedOnSurface(Object target) {
+    if (target == null) return false;
+    try {
+      Class<?> c = target.getClass();
+      java.lang.reflect.Field v = c.getDeclaredField("retainedValid"), rg = c.getDeclaredField("retainedSurfaceGen"),
+                              g = c.getDeclaredField("generation");
+      v.setAccessible(true); rg.setAccessible(true); g.setAccessible(true);
+      return v.getBoolean(target) && rg.getInt(target) == g.getInt(target);
+    } catch (ReflectiveOperationException e) {
+      throw new IllegalStateException("retained state", e);
+    }
   }
 
   private static boolean surfaceValid(Activity a) {
