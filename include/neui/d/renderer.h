@@ -28,8 +28,10 @@ typedef struct neui_shader_texture_desc_t {
 // Backends implement this struct and register with the crossplatform host at link time.
 // The native_handle passed to create_context is platform-specific:
 //   Win32:  HWND
-//   macOS:  NSView*
+//   macOS:  NSView*      iOS: UIView*
 //   Linux:  Window (X11) or wl_surface* (Wayland)
+//   Web:    the canvas id (an integer)
+//   Android: a JNI global reference to the frame's org.neui.NeuiSurfaceTarget
 // All coordinate parameters are logical pixels at 96 DPI baseline.
 // Colour parameters are 0xAARRGGBB.
 typedef struct neui_render_backend {
@@ -136,7 +138,8 @@ typedef struct neui_render_backend {
   // pre-tint code paths. Any other value runs the backend's native
   // multiplicative-tint primitive (D2D effect on Windows, blend-mode
   // multiply + alpha mask on macOS, a cached tinted copy on Cairo and
-  // Canvas 2D); the null backend ignores the tint.
+  // Canvas 2D, a MODULATE colour filter on HWUI); the null backend ignores
+  // the tint.
   void (NEUI_ABI *draw_bitmap)(neui_render_ctx_t ctx, void* bitmap,
                                 float src_x, float src_y, float src_w, float src_h,
                                 float dst_x, float dst_y, float dst_w, float dst_h,
@@ -237,9 +240,10 @@ typedef struct neui_render_backend {
   // reset to empty (effective default) at every begin_frame so a
   // missing pop in one frame can't bleed across.
   //
-  // d2d, cg, cairo and canvas2d all implement the stack (DirectWrite / Core
-  // Text / Fontconfig + FreeType / CSS font), and a family the client
-  // registered through register_font resolves on all of them. The null backend
+  // d2d, cg, cairo, canvas2d and hwui all implement the stack (DirectWrite /
+  // Core Text / Fontconfig + FreeType / CSS font / Android Typeface), and a
+  // family the client registered through register_font resolves on all of
+  // them. The null backend
   // provides no-op stubs to keep the vtable shape; its text does not render at
   // all.
   void (NEUI_ABI *push_font)(neui_render_ctx_t ctx,

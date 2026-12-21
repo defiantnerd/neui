@@ -207,7 +207,7 @@ typedef struct neui_widget_api {
   // the Cocoa glyphs on macOS ("^<shift-glyph><cmd-glyph>Z").
   //
   // XPL HOST ONLY, and only where that host routes input to the popup: win32,
-  // macOS and Linux do; iOS does NOT (its touch path has no tree-popup
+  // macOS, Linux and Android do; iOS and the web do NOT (no tree-popup
   // hit-test), so this returns false there rather than painting a menu that
   // cannot be picked or dismissed. The native win32 / macOS / iOS hosts leave
   // the slot NULL entirely - see the comment at each.

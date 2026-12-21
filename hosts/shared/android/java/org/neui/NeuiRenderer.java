@@ -56,7 +56,11 @@ public final class NeuiRenderer {
   // bitmap is only dropped, never recycled: a display list already synced to
   // the RenderThread keeps its own reference (Stage 0, item 5).
   private static final ArrayList<Bitmap> bitmaps = new ArrayList<>();
-  private static final ArrayList<Integer> freeBitmapIds = new ArrayList<>();
+  // Free ids as a plain int stack: an ArrayList<Integer> boxed every id above
+  // 127, an allocation per bitmap made and released (a CPU shader image per
+  // animated frame).
+  private static int[] freeBitmapIds = new int[16];
+  private static int freeBitmapCount;
   static { bitmaps.add(null); }
 
   static Bitmap createBitmap(int w, int h) {
@@ -66,8 +70,8 @@ public final class NeuiRenderer {
   }
 
   static int registerBitmap(Bitmap b) {
-    if (!freeBitmapIds.isEmpty()) {
-      int id = freeBitmapIds.remove(freeBitmapIds.size() - 1);
+    if (freeBitmapCount > 0) {
+      int id = freeBitmapIds[--freeBitmapCount];
       bitmaps.set(id, b);
       return id;
     }
@@ -78,7 +82,9 @@ public final class NeuiRenderer {
   static void releaseBitmap(int id) {
     if (id <= 0 || id >= bitmaps.size() || bitmaps.get(id) == null) return;
     bitmaps.set(id, null);
-    freeBitmapIds.add(id);
+    if (freeBitmapCount == freeBitmapIds.length)
+      freeBitmapIds = java.util.Arrays.copyOf(freeBitmapIds, freeBitmapCount * 2);
+    freeBitmapIds[freeBitmapCount++] = id;
     if (shadersUsed) NeuiShaders.forgetBitmap(id);
   }
 
@@ -120,7 +126,8 @@ public final class NeuiRenderer {
 
   // Programs whose draw failed on a hardware canvas (NeuiShaders.draw): the
   // native side takes them after the frame and keeps them on the CPU.
-  private static int[] failedShaders = new int[0];
+  private static final int[] NO_FAILURES = new int[0];
+  private static int[] failedShaders = NO_FAILURES;
 
   private static void noteFailedShader(int id) {
     for (int f : failedShaders) if (f == id) return;
@@ -140,7 +147,7 @@ public final class NeuiRenderer {
    */
   static int[] takeFailedShaders() {
     int[] f = failedShaders;
-    failedShaders = new int[0];
+    failedShaders = NO_FAILURES;   // no allocation in a frame where nothing failed
     return f;
   }
 
@@ -274,7 +281,8 @@ public final class NeuiRenderer {
   private static final RectF rectF = new RectF();
   private static final Rect rect = new Rect();
   private static Shader shader;
-  private static final HashMap<Integer, BlendModeColorFilter> tints = new HashMap<>();
+  // Keyed by the tint itself; a SparseArray does not box the key.
+  private static final SparseArray<BlendModeColorFilter> tints = new SparseArray<>();
 
   static {
     fill.setStyle(Paint.Style.FILL);
@@ -406,9 +414,7 @@ public final class NeuiRenderer {
           i += 5;
           if (badCount(nd, 1, i, n - 1)) return false;
           if (nd > 0) {
-            float[] d = new float[nd];
-            for (int k = 0; k < nd; ++k) d[k] = f(ops[i + k]);
-            stroke.setPathEffect(new DashPathEffect(d, f(ops[i + nd])));
+            stroke.setPathEffect(dash(ops, i, nd));
           } else {
             stroke.setPathEffect(null);
           }
@@ -470,6 +476,23 @@ public final class NeuiRenderer {
       }
     }
     return true;
+  }
+
+  // The dash effect for nd lengths at ops[i] and the phase after them: the
+  // last one made is reused while the pattern repeats (a dashed outline
+  // redrawn every frame allocated two objects per stroke).
+  private static int[] lastDash = new int[0];
+  private static DashPathEffect lastDashEffect;
+
+  private static DashPathEffect dash(int[] ops, int i, int nd) {
+    boolean same = lastDashEffect != null && lastDash.length == nd + 1;
+    for (int k = 0; same && k <= nd; ++k) same = lastDash[k] == ops[i + k];
+    if (same) return lastDashEffect;
+    float[] d = new float[nd];
+    for (int k = 0; k < nd; ++k) d[k] = f(ops[i + k]);
+    lastDash = java.util.Arrays.copyOfRange(ops, i, i + nd + 1);
+    lastDashEffect = new DashPathEffect(d, f(ops[i + nd]));
+    return lastDashEffect;
   }
 
   // kind, start xy, end xy, radius, extend, count, then count x (offset, argb).

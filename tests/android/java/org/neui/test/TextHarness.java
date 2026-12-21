@@ -1019,9 +1019,17 @@ public final class TextHarness extends Instrumentation {
   private boolean cycle() throws Exception {
     clearLog();
     tapAt(center(IN));
-    if (!waitFor(this::imeVisible, 4000)) return false;
+    if (!waitFor(this::imeVisible, 4000)) {
+      say("focus cycle: the keyboard did not come up within 4 s of the tap on the field; "
+          + sh("dumpsys input_method").replaceAll("(?s).*(mInputShown=\\w+).*", "$1") + "; last log lines:");
+      dumpLogTail();
+      return false;
+    }
     tapAt(center(BTN));
-    return waitFor(() -> !imeVisible(), 4000);
+    if (waitFor(() -> !imeVisible(), 4000)) return true;
+    say("focus cycle: the keyboard did not go down within 4 s of the tap on the button; last log lines:");
+    dumpLogTail();
+    return false;
   }
 
   private int liveConnections() throws Exception {
@@ -1550,6 +1558,18 @@ public final class TextHarness extends Instrumentation {
 
   // Every field's newest text, kept across clearLog (the client logs a change once).
   private final HashMap<String, String> texts = new HashMap<>();
+
+  // Diagnostics for a failed wait: the last lines the client, the input
+  // connection and the scripted IME logged, with times.
+  private void dumpLogTail() {
+    try {
+      String[] l = shell("logcat -d -v time -s neui-ev:I neui-ime:I neui:I ScriptIme:I InputMethodManager:I ImeTracker:I")
+          .split("\n");
+      for (int i = Math.max(0, l.length - 25); i < l.length; ++i) say("  " + l[i]);
+    } catch (Exception e) {
+      say("  (no log: " + e + ")");
+    }
+  }
 
   private void clearLog() throws Exception {
     events();   // what is still unread

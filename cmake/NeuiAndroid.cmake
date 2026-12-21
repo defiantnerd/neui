@@ -26,10 +26,31 @@ set(NEUI_ANDROID_TARGET_SDK "" CACHE STRING
 # the one place to change them.
 set(NEUI_ANDROID_PACKAGE_PREFIX "org.neui.examples" CACHE STRING
     "Package id prefix of the example APKs")
+# Native libraries go into the APK stripped (llvm-strip --strip-unneeded: no
+# debug info, no static symbol table), as Gradle does; the unstripped library
+# stays in the build tree for ndk-stack / lldb. The NDK's toolchain file builds
+# every configuration with -g, so an unstripped Release library is ten times
+# its stripped size (Stage 9: neui_example 27.0 MB -> 2.5 MB). AUTO (the
+# default) decides per configuration when the build is generated: a Debug
+# configuration keeps its symbols in the APK, every other one (an empty
+# CMAKE_BUILD_TYPE included) is stripped; ON / OFF force it.
+set(NEUI_ANDROID_STRIP AUTO CACHE STRING
+    "Strip native libraries packed into APKs: AUTO (all but Debug), ON or OFF")
+set_property(CACHE NEUI_ANDROID_STRIP PROPERTY STRINGS AUTO ON OFF)
 
-set(NEUI_ANDROID_JAVA_DIR "${CMAKE_CURRENT_LIST_DIR}/../hosts/shared/android/java")
-get_filename_component(NEUI_ANDROID_JAVA_DIR "${NEUI_ANDROID_JAVA_DIR}" ABSOLUTE)
-set(NEUI_ANDROID_WORK_DIR "${CMAKE_BINARY_DIR}/android")
+# What neui_android_apk() reads outside its own arguments. In the cache
+# (INTERNAL, so rewritten at every configure) rather than as plain variables:
+# a project that pulls neui in with add_subdirectory() calls the function from
+# its own directory, where variables set here would not be visible.
+get_filename_component(_neui_java "${CMAKE_CURRENT_LIST_DIR}/../hosts/shared/android/java" ABSOLUTE)
+set(NEUI_ANDROID_JAVA_DIR "${_neui_java}" CACHE INTERNAL "")
+# neui's own manifest template, the default for an APK that names none - found
+# from this file, not from PROJECT_SOURCE_DIR, which is the caller's project
+# when neui is pulled in with add_subdirectory().
+get_filename_component(_neui_manifest
+                       "${CMAKE_CURRENT_LIST_DIR}/../examples/android/AndroidManifest.xml.in" ABSOLUTE)
+set(NEUI_ANDROID_DEFAULT_MANIFEST "${_neui_manifest}" CACHE INTERNAL "")
+set(NEUI_ANDROID_WORK_DIR "${CMAKE_BINARY_DIR}/android" CACHE INTERNAL "")
 
 # The highest version among the entries of `dir` that match `prefix`<version>.
 function(_neui_android_newest out dir prefix)
@@ -148,6 +169,9 @@ function(_neui_android_shared_steps)
     return()
   endif()
   set(w "${NEUI_ANDROID_WORK_DIR}")
+  if(NOT IS_DIRECTORY "${NEUI_ANDROID_JAVA_DIR}")
+    message(FATAL_ERROR "neui: the Java glue directory '${NEUI_ANDROID_JAVA_DIR}' is not there")
+  endif()
   file(GLOB_RECURSE srcs "${NEUI_ANDROID_JAVA_DIR}/*.java")
   add_custom_command(
     OUTPUT "${w}/neui-glue.jar" "${w}/glue-dex/classes.dex"
@@ -196,6 +220,13 @@ endfunction()
 # The manifest template sees @NEUI_APK_PACKAGE@, @NEUI_APK_LIBRARY@,
 # @NEUI_APK_LABEL@, @NEUI_APK_MIN_SDK@ and @NEUI_APK_TARGET_SDK@.
 function(neui_android_apk name)
+  foreach(v NEUI_ANDROID_JAVA_DIR NEUI_ANDROID_WORK_DIR NEUI_ANDROID_DEFAULT_MANIFEST NEUI_ANDROID_MIN_SDK
+            NEUI_ANDROID_ABI NEUI_ANDROID_PATHSEP)
+    if("${${v}}" STREQUAL "")
+      message(FATAL_ERROR "neui_android_apk(${name}): ${v} is empty - is cmake/NeuiAndroid.cmake included "
+                          "(neui's top-level CMakeLists.txt does it on Android)?")
+    endif()
+  endforeach()
   cmake_parse_arguments(APK "NO_GLUE" "LIBRARY;PACKAGE;LABEL;MANIFEST;RES" "JAVA_SOURCES;ASSETS" ${ARGN})
   _neui_android_find_tools()
   set(w "${NEUI_ANDROID_WORK_DIR}")
@@ -210,7 +241,7 @@ function(neui_android_apk name)
     set(APK_LABEL "${name}")
   endif()
   if(NOT APK_MANIFEST)
-    set(APK_MANIFEST "${PROJECT_SOURCE_DIR}/examples/android/AndroidManifest.xml.in")
+    set(APK_MANIFEST "${NEUI_ANDROID_DEFAULT_MANIFEST}")
   endif()
   set(NEUI_APK_PACKAGE "${APK_PACKAGE}")
   set(NEUI_APK_LIBRARY "${APK_LIBRARY}")
@@ -261,6 +292,17 @@ function(neui_android_apk name)
       COMMAND ${CMAKE_COMMAND} -E make_directory "${stage}/lib/${NEUI_ANDROID_ABI}"
       COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:${APK_LIBRARY}>"
               "${stage}/lib/${NEUI_ANDROID_ABI}/$<TARGET_FILE_NAME:${APK_LIBRARY}>")
+    set(so "${stage}/lib/${NEUI_ANDROID_ABI}/$<TARGET_FILE_NAME:${APK_LIBRARY}>")
+    string(TOUPPER "${NEUI_ANDROID_STRIP}" strip_mode)
+    if(CMAKE_STRIP AND strip_mode STREQUAL "AUTO")
+      # Decided per configuration: Debug touches the file (a no-op), every
+      # other configuration strips it - one command of three words either way.
+      list(APPEND steps
+        COMMAND "$<IF:$<CONFIG:Debug>,${CMAKE_COMMAND},${CMAKE_STRIP}>"
+                "$<IF:$<CONFIG:Debug>,-E,--strip-unneeded>" "$<IF:$<CONFIG:Debug>,touch_nocreate,-p>" "${so}")
+    elseif(CMAKE_STRIP AND strip_mode)
+      list(APPEND steps COMMAND "${CMAKE_STRIP}" --strip-unneeded "${so}")
+    endif()
     list(APPEND zip_inputs lib)
     # 16 KB pages (Android 15+ devices may use them; the NDK's default too).
     target_link_options(${APK_LIBRARY} PRIVATE "-Wl,-z,max-page-size=16384")
@@ -325,21 +367,21 @@ endfunction()
 
 # The APKs' minSdkVersion: the API level the native code is built for.
 if(ANDROID_PLATFORM_LEVEL)
-  set(NEUI_ANDROID_MIN_SDK "${ANDROID_PLATFORM_LEVEL}")
+  set(NEUI_ANDROID_MIN_SDK "${ANDROID_PLATFORM_LEVEL}" CACHE INTERNAL "")
 elseif(CMAKE_SYSTEM_VERSION)
-  set(NEUI_ANDROID_MIN_SDK "${CMAKE_SYSTEM_VERSION}")
+  set(NEUI_ANDROID_MIN_SDK "${CMAKE_SYSTEM_VERSION}" CACHE INTERNAL "")
 else()
-  set(NEUI_ANDROID_MIN_SDK 29)
+  set(NEUI_ANDROID_MIN_SDK 29 CACHE INTERNAL "")
 endif()
 # lib/<abi>/ in the APK: CMake's own Android support names the ABI
 # CMAKE_ANDROID_ARCH_ABI, the NDK's toolchain file ANDROID_ABI.
 if(CMAKE_ANDROID_ARCH_ABI)
-  set(NEUI_ANDROID_ABI "${CMAKE_ANDROID_ARCH_ABI}")
+  set(NEUI_ANDROID_ABI "${CMAKE_ANDROID_ARCH_ABI}" CACHE INTERNAL "")
 else()
-  set(NEUI_ANDROID_ABI "${ANDROID_ABI}")
+  set(NEUI_ANDROID_ABI "${ANDROID_ABI}" CACHE INTERNAL "")
 endif()
 if(CMAKE_HOST_WIN32)
-  set(NEUI_ANDROID_PATHSEP "$<SEMICOLON>")
+  set(NEUI_ANDROID_PATHSEP "$<SEMICOLON>" CACHE INTERNAL "")
 else()
-  set(NEUI_ANDROID_PATHSEP ":")
+  set(NEUI_ANDROID_PATHSEP ":" CACHE INTERNAL "")
 endif()

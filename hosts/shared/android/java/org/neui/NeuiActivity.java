@@ -103,8 +103,12 @@ public class NeuiActivity extends Activity {
     edgeToEdge();   // after setContentView: the insets controller needs the decor view
     // The soft keyboard's height arrives as an inset (the window does not
     // resize: it is edge to edge); the view pans, the frame keeps its size.
+    // STATE_HIDDEN: with UNSPECIFIED and a resizable window the system showed
+    // the keyboard by itself at launch whenever the client had focused a text
+    // field (neui_example does); it comes up only for a touch on a field
+    // (NeuiSurfaceView.imeKeyboard), as Stage 5 decided.
     getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
-                                 | WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED);
+                                 | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
     // Published only now: the neui thread may bind a frame to it at once.
     instances.add(this);
     NeuiBridge.activity = this;

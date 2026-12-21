@@ -149,7 +149,9 @@ typedef struct neui_notify_api
   // NEUI_ATTR_MODAL dialog). Returns the NEUI_ID_* of the chosen button,
   // or 0 on failure (bad widget, cross-session handle, no host surface).
   // On win32 (native AND xpl) this is MessageBoxExW with a neutral
-  // language id; macOS maps to NSAlert run modally; the null platform
+  // language id; macOS maps to NSAlert run modally; Linux and the web draw
+  // a neui box (Linux in its own window, the web over the page) and Android
+  // shows an AlertDialog, each blocking in a nested loop; the null platform
   // returns 0.
   //
   // iOS DIVERGENCE: UIAlertController is inherently asynchronous (it is
@@ -187,8 +189,10 @@ typedef struct neui_notify_api
   // run modally; Linux = the XDG desktop portal when D-Bus and a portal
   // implementation are both present, otherwise a neui-drawn browser over
   // the Cairo backend (same graceful degradation as the message box, and
-  // the portal falls through to it on any error). The null platform and
-  // iOS return -1.
+  // the portal falls through to it on any error); Android = the system's
+  // document picker, the document copied to a cache path that stays linked
+  // to it (written back when the client closes the file - d/android.h). The
+  // null platform, iOS and the web return -1.
   int  (NEUI_ABI *open_file)(neui_session_t session,
                              neui_widget_t parent_window,
                              const neui_file_dialog_t* desc,
@@ -205,7 +209,8 @@ typedef struct neui_notify_api
   // is left alone, even if it does not match the filter.
   //
   // Per host: win32 = IFileSaveDialog; macOS = NSSavePanel; Linux =
-  // portal SaveFile or the neui-drawn browser. Overwrite confirmation is
+  // portal SaveFile or the neui-drawn browser; Android = the document
+  // picker's create mode (it never overwrites: a taken name gets " (1)"). Overwrite confirmation is
   // on by default (NEUI_FD_NO_OVERWRITE_PROMPT turns it off).
   int  (NEUI_ABI *save_file)(neui_session_t session,
                              neui_widget_t parent_window,

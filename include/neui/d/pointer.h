@@ -60,7 +60,8 @@ extern "C" {
 // NEUI_API_TIMER and NEUI_API_EMBED. On Windows and macOS neui_get_api(NULL)
 // returns the NATIVE host first, so a client taking the default there gets NULL.
 // Feature-detect; never assume the pointer is non-null. begin_relative also
-// returns false on a platform with no warping seam (iOS, null), so a touch
+// returns false on a platform with no warping seam (iOS, null, the web,
+// Android), so a touch
 // platform degrades to ordinary bounded drags rather than misbehaving.
 #define NEUI_API_POINTER "com.defiantnerd.neui.extension.pointer/0"
 

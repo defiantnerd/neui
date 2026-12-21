@@ -43,8 +43,9 @@
 // path (hover, buttons, a synthesised double click, the wheel), mirroring
 // platform_linux.cpp / platform_web.cpp. Hardware keys arrive already
 // filtered (NeuiActivity.dispatchKeyEvent asks android_key_wanted) and are
-// routed in the Linux order: popup gates, Tab, an open menubar, accelerators,
-// KEYDOWN, KEYCHAR. The decisions that need no Session live in
+// routed in the Linux order: the tree popup's keys, the popup-surface gate,
+// the overlay popup's keys, Tab, an open menubar, accelerators, KEYDOWN,
+// KEYCHAR. The decisions that need no Session live in
 // hosts/shared/android/input_android.h and are Tier-1 tested.
 //
 // Blocking UI (Stage 4). A DIALOG frame is an android.app.Dialog window with a

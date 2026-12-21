@@ -52,8 +52,9 @@ Consequences worth knowing:
 ### Why two backings, and a clamp rect rather than a capability bit
 
 Whether a popup may exceed its frame is a real platform difference — owned
-top-level windows exist on win32 / macOS / X11 and do not on iOS, WASM, LVGL or
-null — but it is not something a client should write two UIs for. So the **type
+top-level windows exist on win32 / macOS / X11 and do not on iOS, WASM,
+Android (a standalone app's frame is its whole Activity window), LVGL or null —
+but it is not something a client should write two UIs for. So the **type
 exists everywhere** and the backing varies, which keeps one content path in the
 client and one layout path in the host. A type that vanished where it cannot be a
 window would force the fork, and on iOS it would also mean client code that fails
@@ -412,10 +413,11 @@ handler had already destroyed.
 | Linux (xpl) | **yes** | not yet | verified 2026-08-14: `tests/popup_surface_smoke_linux.cpp` (one defect found, below) |
 | iOS / null | never | not yet | an AUv3 view has no top-level window to escape into |
 | web (xpl) | never | not yet | a canvas cannot leave its page box; `open()` fails as on iOS / null |
+| Android (xpl) | not planned | not yet | a standalone app's frame is the whole Activity window, so there is nothing to leave; `open()` fails as on iOS / null (`platform_supports_popup_surface` false) until the in-frame backing exists |
 | native win32 / macOS hosts | n/a | n/a | `NEUI_API_POPUP` is xpl-only, like `_EMBED` / `_TIMER` / `_POINTER` / `_A11Y` |
 
-**Linux has now been built and run too** (2026-08-14, X.Org 24.1 under WSLg /
-Weston XWM). Like win32 it compiled warning-clean on the first attempt, and both
+**Linux has now been built and run too** (2026-08-14, an X.Org 24.1 server
+whose window manager publishes no `_NET_WORKAREA`). Like win32 it compiled warning-clean on the first attempt, and both
 of its check-first items came back clean:
 
 - the `XGrabPointer` **does** succeed after the map - asserted from a second X

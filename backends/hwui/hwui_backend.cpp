@@ -158,6 +158,36 @@ namespace
     ~LocalFrame() { if (e) e->PopLocalFrame(nullptr); }
   };
 
+  // NEUI_DEBUG_PAINT_STATS=1: once a second, what set_frame_damage decided
+  // and why (logcat, tag neui-paint). Read once.
+  struct DamageStats
+  {
+    long full = 0, partial = 0, partial_empty = 0, not_presented = 0;
+    long no_base = 0, pool_full = 0, overdraw = 0, cost = 0, java_refused = 0, off = 0;
+    long live_max = 0;
+    long ints_full = 0, ints_partial = 0, text_full = 0, text_partial = 0;   // command buffer
+    // JNI calls (into Java and array copies) and text measures, per window
+    // frame. Counted whether or not the switch is on - plain integer
+    // increments, cheaper than testing it; only the log line is gated.
+    long jni = 0, measures = 0, measure_misses = 0;
+    int64_t measure_ns = 0;
+    int64_t last_ns = 0;
+  };
+  DamageStats g_stats;
+  bool stats_on()
+  {
+    static const bool on = [] {
+      const char* v = std::getenv("NEUI_DEBUG_PAINT_STATS");
+      return v && *v && *v != '0';
+    }();
+    return on;
+  }
+  int64_t mono_ns()
+  {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+  }
   // ---- Fonts ---------------------------------------------------------------------
 
   struct FontState
@@ -194,6 +224,7 @@ namespace
     LocalFrame lf(e, 4);
     jstring fam = fs.family.empty() ? nullptr : new_jstring(e, fs.family.c_str());
     e->CallStaticVoidMethod(g_renderer, m_define_font, id, fam, w, fs.italic ? JNI_TRUE : JNI_FALSE);
+    ++g_stats.jni;
     if (failed(e)) return 0;
     ids.emplace(std::move(key), id);
     return id;
@@ -389,30 +420,10 @@ namespace
     return f;
   }
 
-  // NEUI_DEBUG_PAINT_STATS=1: once a second, what set_frame_damage decided
-  // and why (logcat, tag neui-paint). Read once.
-  struct DamageStats
+  double per_frame(int64_t v)
   {
-    long full = 0, partial = 0, partial_empty = 0, not_presented = 0;
-    long no_base = 0, pool_full = 0, overdraw = 0, cost = 0, java_refused = 0, off = 0;
-    long live_max = 0;
-    long ints_full = 0, ints_partial = 0, text_full = 0, text_partial = 0;   // command buffer
-    int64_t last_ns = 0;
-  };
-  DamageStats g_stats;
-  bool stats_on()
-  {
-    static const bool on = [] {
-      const char* v = std::getenv("NEUI_DEBUG_PAINT_STATS");
-      return v && *v && *v != '0';
-    }();
-    return on;
-  }
-  int64_t mono_ns()
-  {
-    timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+    const long frames = g_stats.full + g_stats.partial + g_stats.not_presented;
+    return frames ? static_cast<double>(v) / static_cast<double>(frames) : 0.0;
   }
   void stats_tick()
   {
@@ -424,12 +435,15 @@ namespace
                         "frames: %ld full, %ld partial (%ld with nothing on the surface), "
                         "%ld not presented; refused: %ld no base, %ld pool full, %ld overdraw, %ld cost, "
                         "%ld by the target, %ld off; most live patches %ld; command buffer "
-                        "avg %ld B full, %ld B partial",
+                        "avg %ld B full, %ld B partial; per frame %.1f JNI calls, %.1f text measures "
+                        "(%.2f missed the cache, %.3f ms in Java)",
                         g_stats.full, g_stats.partial, g_stats.partial_empty, g_stats.not_presented,
                         g_stats.no_base, g_stats.pool_full, g_stats.overdraw, g_stats.cost, g_stats.java_refused,
                         g_stats.off, g_stats.live_max,
                         g_stats.full ? (g_stats.ints_full * 4 + g_stats.text_full * 2) / g_stats.full : 0L,
-                        g_stats.partial ? (g_stats.ints_partial * 4 + g_stats.text_partial * 2) / g_stats.partial : 0L);
+                        g_stats.partial ? (g_stats.ints_partial * 4 + g_stats.text_partial * 2) / g_stats.partial : 0L,
+                        per_frame(g_stats.jni), per_frame(g_stats.measures), per_frame(g_stats.measure_misses),
+                        per_frame(g_stats.measure_ns) / 1e6);
     g_stats = DamageStats{};
     g_stats.last_ns = now;
   }
@@ -624,6 +638,7 @@ namespace
       jfloatArray out = e->NewFloatArray(2);
       if (out) {
         e->CallStaticVoidMethod(g_renderer, m_metrics, id, size, out);
+        g_stats.jni += 3;
         if (!failed(e)) {
           float v[2] = { 0, 0 };
           e->GetFloatArrayRegion(out, 0, 2, v);
@@ -734,6 +749,7 @@ namespace
     }
     e->SetIntArrayRegion(st->j_ops, 0, n_ops, st->ops.data());
     if (n_text) e->SetCharArrayRegion(st->j_text, 0, n_text, st->text.data());
+    g_stats.jni += n_text ? 2 : 1;
     return !failed(e);
   }
 
@@ -763,6 +779,7 @@ namespace
       st->j_patch_cap = cap;
     }
     e->SetIntArrayRegion(st->j_patch, 0, n, v.data());
+    ++g_stats.jni;
     return !failed(e);
   }
 
@@ -797,10 +814,12 @@ namespace
                              static_cast<jint>(st->patch.size()))
           : e->CallIntMethod(st->target, m_present, st->j_ops, n, st->j_text,
                              static_cast<jlong>(g_vsync_ns));
+        ++g_stats.jni;
         if (!failed(e)) {
           st->status = static_cast<PresentStatus>(r);
           if (r == present_ok) {
             st->hardware = e->CallBooleanMethod(st->target, m_last_hw) == JNI_TRUE;
+            ++g_stats.jni;
             failed(e);
           }
         }
@@ -947,10 +966,14 @@ namespace
        .append(std::to_string(neui_detail::font_size_q10(font_size))).append(1, '\x1f')
        .append(text, len);
     auto& cache = measure_cache();
+    ++g_stats.measures;
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
     JNIEnv* e = env();
     if (!e) return 0.0f;
+    ++g_stats.measure_misses;
+    g_stats.jni += 3;   // NewCharArray, SetCharArrayRegion, measure
+    const int64_t t0 = stats_on() ? mono_ns() : 0;
     std::vector<jchar> u16;
     u16.reserve(len);
     append_utf16(u16, text, len);
@@ -964,6 +987,7 @@ namespace
                                    static_cast<jint>(u16.size()));
       if (failed(e)) return 0.0f;
     }
+    if (t0) g_stats.measure_ns += mono_ns() - t0;
     if (cache.size() > 20000) cache.clear();
     cache.emplace(std::move(key), w);
     return w;
@@ -1506,6 +1530,7 @@ namespace
     if (!e || !g_jni_ok) return false;
     const jint gen = e->CallIntMethod(st->target, m_can_patch, static_cast<jint>(st->w_px),
                                       static_cast<jint>(st->h_px));
+    ++g_stats.jni;
     if (failed(e) || gen < 0) {
       st->pool.lost();
       ++g_stats.java_refused;
@@ -1719,6 +1744,7 @@ namespace
   {
     LocalFrame lf(e, 2);
     auto arr = static_cast<jintArray>(e->CallStaticObjectMethod(g_renderer, m_take_failed));
+    ++g_stats.jni;
     if (failed(e) || !arr) return;
     const jsize n = e->GetArrayLength(arr);
     std::vector<jint> ids(static_cast<size_t>(n));
@@ -1752,6 +1778,7 @@ namespace
       bool gpu = false;
       if (e) {
         gpu = e->CallBooleanMethod(st->target, m_shaders_on_gpu) == JNI_TRUE;
+        ++g_stats.jni;
         if (failed(e)) gpu = false;
       }
       st->shader_gpu = gpu ? 1 : 0;

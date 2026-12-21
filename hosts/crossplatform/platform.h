@@ -14,8 +14,12 @@
 // implementation files include the full definition.
 namespace neui_detail { class DataItem; }
 
-// Platform abstraction for the crossplatform host.
-// platform_win32.cpp implements this on Windows; platform_null.cpp elsewhere.
+// Platform abstraction for the crossplatform host. One implementation per
+// platform: platform_win32.cpp (Windows), platform_macos.mm (macOS),
+// platform_linux.cpp (Linux / X11), platform_ios.mm (iOS / iPadOS),
+// platform_web.cpp (Emscripten), platform_android.cpp (Android, with
+// android_main.cpp), platform_lvgl.cpp (the experimental LVGL host) and
+// platform_null.cpp everywhere else.
 
 // Public NEUI_KEY_* / NEUI_KMOD_* constants come from <neui/neui.h>'s
 // d/keys.h header. Mouse-modifier bits (NEUI_MK_*) come from d/events.h
@@ -26,7 +30,9 @@ namespace neui_detail { class DataItem; }
 // the bit NEUI_MK_ALT reserves, so forwarding would report a phantom Alt on
 // any mouse with side buttons. Each OS has a translation helper for this -
 // hosts/shared/{win32/keys_win32.h,macos/keys_macos.h,linux/keys_linux.h}
-// (win32_buttonmap / mac_buttonmap / x11_buttonmap). Use them: they also add
+// (win32_buttonmap / mac_buttonmap / x11_buttonmap; the web has
+// web_buttonmap in hosts/shared/web/keys_web.h, Android mk_from_android in
+// hosts/shared/mouse_modifiers.h). Use them: they also add
 // the bits no OS puts in a mouse event's own state word - NEUI_MK_ALT and
 // NEUI_MK_COMMAND on Win32 (read from GetKeyState), Option / Command on macOS.
 // The modifier keys as KEYDOWN / KEYUP (NEUI_KEY_SHIFT / _CONTROL / _ALT /
@@ -548,8 +554,8 @@ namespace xpl_host
   // Show or hide a checkmark on a leaf command item.
   // Win32: CheckMenuItem(MF_CHECKED / MF_UNCHECKED).
   // macOS: NSMenuItem.state = NSControlStateValueOn / Off.
-  // Linux: no-op (the in-frame menu reads MenuItemData::checked when painting).
-  // iOS / null: no-op.
+  // Linux / web / Android: no-op (the in-frame menu reads MenuItemData::checked
+  // when painting). iOS / null: no-op.
   void  platform_menubar_check_item(void* parent_hmenu, uint32_t cmd_id, bool checked);
 
   // Replace the display text of an existing command item (text already includes
@@ -623,7 +629,8 @@ namespace xpl_host
   // platform_begin_relative_pointer records the anchor in whatever coordinates
   // that platform needs for the warp-back (SCREEN px on every current
   // platform - deliberately opaque to the caller, which only passes them back)
-  // and returns false when the platform has no seam at all (iOS / null), so
+  // and returns false when the platform has no seam at all (iOS / null / the
+  // web / Android), so
   // begin_relative can honestly report failure instead of pinning nothing.
   //
   // The three implementations are NOT the same shape, and the difference is
@@ -674,7 +681,8 @@ namespace xpl_host
   // widgets underneath - strictly worse than not offering the feature.
   // show_tree_popup therefore refuses when this is false, so the API fails
   // honestly instead of painting something inert. (Same shape as
-  // platform_supports_ui_scale, and as begin_relative on iOS / null.)
+  // platform_supports_ui_scale, and as begin_relative on iOS / null / the web /
+  // Android.) True on win32, macOS, Linux and Android; false on iOS and the web.
   bool platform_supports_tree_popup();
 
   // Modal file dialog owned by the given frame's native window, behind

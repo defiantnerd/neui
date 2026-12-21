@@ -5,7 +5,8 @@ name: CI
 #   - macOS   : native AppKit host + CoreGraphics backend (AppleClang, Xcode)
 #   - Windows : native Win32 host + Direct2D backend (MSVC)
 # plus the iOS simulator, the web (Emscripten, unit suite under node) and
-# Android (NDK, unit suite on an emulator).
+# Android (NDK; the unit suite and the device tests on an x86_64 emulator at
+# API 29 and 36).
 # Each job configures, builds Debug, and runs the ctest suite. The build is
 # warning-clean by design (the project turns warnings up but not into errors),
 # so this guards against compile breaks and test regressions on every host.
@@ -201,31 +202,60 @@ jobs:
           grep -Eq 'test cases \([0-9]+ passed, 0 failed\); [0-9]+ checks \(0 failed\)' sim-out.txt
           echo "iOS unit tests passed."
 
-  # Android (plans/android-host.md): the whole tree built with the NDK for
-  # x86_64 (the emulator on a CI runner is hardware-accelerated by KVM only for
-  # the host's own architecture), then the unit suite run on an emulator. The
-  # top-level CMakeLists.txt makes tests/android/adb_run.sh the ctest emulator,
-  # so ctest pushes each test binary to the device and runs it there. The NDK is
-  # pinned to the one the Stage 0 spikes were measured with; the runner's SDK
-  # preinstalls others, so it is installed when missing.
+  # Android (plans/android-host.md, docs/host-android.md): the whole tree built
+  # with the NDK for x86_64 (the emulator on a CI runner is hardware-accelerated
+  # by KVM only for the host's own architecture), then every ctest entry run on
+  # an emulator: the unit suite through tests/android/adb_run.sh (the top-level
+  # CMakeLists.txt makes it the ctest emulator, so ctest pushes each binary to
+  # the device and runs it there) and the device tests - APKs run as
+  # Instrumentations by tests/android/instrument_run.sh, and a few shell
+  # scripts. Two API levels: 29, the minimum (the API 33+ shader smoke SKIPs
+  # there, the harnesses skip what Android 10 cannot report), and 36, the level
+  # every stage was verified on locally. The NDK, the build-tools and the
+  # platform are pinned to the ones the port was built with; the runner's SDK
+  # preinstalls others, so they are installed when missing.
+  # NEVER RUN YET: what only a real run can tell is listed in
+  # plans/android-host.md ("Stage 9 results", CI).
   android:
-    name: Android (NDK · x86_64 emulator)
+    name: Android (NDK · x86_64 emulator, API ${{ matrix.api }})
     runs-on: ubuntu-latest
+    # A full run takes about 10 minutes on an arm64 emulator on an
+    # Apple-silicon Mac; a software-rendered x86_64 emulator on a hosted
+    # runner is slower.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - api: 29
+            target: default
+          - api: 36
+            target: google_apis
     env:
       NDK_VERSION: 30.0.16248370
+      BUILD_TOOLS: 37.0.0
+      PLATFORM: android-36
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install the pinned NDK
+      # javac / d8 / apksigner; the port was built with JDK 21.
+      - name: JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install the pinned NDK, build-tools and platform
         run: |
-          if [ ! -d "$ANDROID_HOME/ndk/$NDK_VERSION" ]; then
-            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION"
-          fi
+          sdkm="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkm" --licenses > /dev/null || true
+          if [ ! -d "$ANDROID_HOME/ndk/$NDK_VERSION" ]; then "$sdkm" --install "ndk;$NDK_VERSION"; fi
+          if [ ! -d "$ANDROID_HOME/build-tools/$BUILD_TOOLS" ]; then "$sdkm" --install "build-tools;$BUILD_TOOLS"; fi
+          if [ ! -d "$ANDROID_HOME/platforms/$PLATFORM" ]; then "$sdkm" --install "platforms;$PLATFORM"; fi
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
-      # Minimum API 29: the oldest platform neui supports is also the one the
-      # unit suite runs on below.
+      # Minimum API 29 for the native code; the APKs target the pinned platform.
       - name: Configure
         run: >
           cmake -B build-android
@@ -234,6 +264,10 @@ jobs:
           -DANDROID_ABI=x86_64
           -DANDROID_PLATFORM=android-29
           -DANDROID_STL=c++_static
+          -DNEUI_ANDROID_BUILD_TOOLS=$BUILD_TOOLS
+          -DNEUI_ANDROID_COMPILE_SDK=36
+          -DNEUI_ANDROID_TEST_TIMEOUT_SCALE=3
+          -DNEUI_ANDROID_SHADER_SMOKE_REPORT_ONLY=ON
           -DNEUI_WERROR=ON
 
       - name: Build
@@ -248,12 +282,28 @@ jobs:
           sudo udevadm trigger --name-match=kvm
 
       # Each line of `script` is its own shell command, so it stays one line.
-      # A plain (non-Google-APIs) image: the unit suite is a command-line
-      # binary, nothing here needs Play services.
+      # NEUI_ANDROID_SHADER_SMOKE_REPORT_ONLY (configure, above): the shader
+      # smoke prints its GPU-against-CPU pixel rows but does not assert them -
+      # the runner's emulator renders through a software GPU whose exactness
+      # was never measured (the smoke says so at its start and end).
+      # enable-hw-keyboard: the input and text harnesses were written against a
+      # hardware-keyboard image. A ctest
+      # timeout kills instrument_run.sh with SIGKILL, so its restore of the
+      # device settings does not run - irrelevant on this throwaway emulator.
+      # disable-animations must stay false: an animator duration scale of 0 is
+      # Android's reduced motion, which holds neui's animation clock, and the
+      # input harness checks the clock's rate. The profile is the local
+      # emulator's screen (1080 x 2400, 420 dpi): the harnesses compute their
+      # touch points from the windows, but a few expected sizes (a dialog
+      # clamped to the display) were measured there. The device tests run one
+      # at a time (ctest's default), as they share the device's settings.
       - name: Test (emulator)
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 29
+          api-level: ${{ matrix.api }}
           arch: x86_64
-          target: default
+          target: ${{ matrix.target }}
+          profile: pixel_6
+          disable-animations: false
+          enable-hw-keyboard: true
           script: ctest --test-dir build-android --output-on-failure

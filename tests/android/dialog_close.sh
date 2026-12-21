@@ -107,7 +107,18 @@ run_case() {   # name, source ("" = touchscreen, "mouse")
   [ -n "$fr" ]; check $? "$name: the window manager has the dialog's window ($fr)"
   [ -n "$fr" ] || return
   wait_focus neui-d1 5; check $? "$name: the dialog's window has the focus"
-  sleep 0.3
+  # The frame as it settles: the first read can be "0 0 0 0" (the window is
+  # listed before its first layout; a tap there goes to 0,0) or, as in
+  # about_dialog.sh, a transient position.
+  local a b i=0
+  a=$(window_frame neui-d1)
+  while [ "$i" -lt 15 ]; do
+    sleep 0.3
+    b=$(window_frame neui-d1)
+    [ -n "$b" ] && [ "$b" = "$a" ] && [ "$b" != "0 0 0 0" ] && break
+    a=$b; i=$((i + 1))
+  done
+  fr=$b
   # "Kill owner": centre (80, 86) below the dialog's client origin, which is
   # its menubar band (24 dp) below the window's top.
   local l t

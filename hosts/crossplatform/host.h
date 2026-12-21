@@ -1616,8 +1616,10 @@ namespace xpl_host
     // Where the in-frame band starts (logical px from the frame's top): below
     // the platform's extra top inset (platform_frame_extra_top_inset - a
     // status bar the frame is drawn under, Android), so the band sits between
-    // that inset and the content. 0 on every platform whose extra inset is 0
-    // (Linux, the web); 0 too where no band is drawn.
+    // that inset and the content. The band is drawn where
+    // platform_menubar_in_frame() is true - Linux, the web, Android; of those
+    // only Android has an extra top inset, so it is 0 on Linux and the web,
+    // and 0 too where no band is drawn.
     int  menubar_band_top(uint32_t frame_index);
 
     // Usable content area of a widget in its own coordinate space (logical px).

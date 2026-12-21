@@ -12,7 +12,7 @@ This includes using fonts, colors and sizes that are defined from the target sys
 * strict separation of client and host
 * extensible
 * skinnable, asset-driven controls (compound / behavior / component assets, filmstrips, SVG-style filters)
-* shaders in a small GLSL subset (`.nsl`, via `NEUI_API_SHADER`): on the CPU with identical pixels on every platform, on the GPU through Direct2D on windows
+* shaders in a small GLSL subset (`.nsl`, via `NEUI_API_SHADER`): on the CPU with identical pixels on every platform, on the GPU through Direct2D on windows and as AGSL on Android 13+
 * partial repaint: the crossplatform host redraws only what changed
 
 ## targets
@@ -21,6 +21,8 @@ This includes using fonts, colors and sizes that are defined from the target sys
 * macOS (implemented)
 * linux (implemented, X11 + Cairo via the crossplatform host)
 * iOS / iPadOS (implemented, native UIKit host + crossplatform host)
+* web (implemented, WebAssembly via Emscripten, crossplatform host + Canvas 2D; embeddable into existing pages - see `docs/host-web.md`)
+* android (implemented, crossplatform host + a GPU backend on Android's own HWUI renderer, API 29+, APKs built by CMake without Gradle; verified on an emulator so far - see `docs/host-android.md`)
 * crossplatform for all of the above
 * embedded (DAW plugin windows via `NEUI_API_EMBED` on windows / macOS / linux, incl. X11 host run-loop integration; a plugin sets `-DNEUI_OBJC_SUFFIX=<its own>` so its Objective-C classes don't meet another neui binary's in one host; on Windows its window classes are its DLL's own, and `-DNEUI_WIN32_CLASS_SUFFIX=<its own>` names them)
 * bare-metal / MCU panels via LVGL (**experimental** prototype, opt-in and Windows-hosted for now; work resumes when target hardware is available - see `docs/host-lvgl.md`)
@@ -102,6 +104,8 @@ add_subdirectory(third_party/neui)   # tests + examples default off here
 add_executable(my_app main.c)
 target_link_libraries(my_app PRIVATE neui)
 ```
+
+On Android an app is a shared library plus an APK instead: `add_library(my_app SHARED ...)`, link `neui` with `-Wl,-u,JNI_OnLoad` (which pulls in the entry point that runs your `main`), and package it with `neui_android_apk()` from `cmake/NeuiAndroid.cmake` - see `docs/host-android.md`.
 
 The C language is chosen for the interface, internal structures are C/C++ or Objective-C.
 Since all access is provided via one symbol, this can either be a dynamically loaded library or compiled statically.

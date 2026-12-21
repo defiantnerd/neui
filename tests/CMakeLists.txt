@@ -580,10 +580,19 @@ if(ANDROID)
     MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/ShaderGpuSmokeManifest.xml.in"
     JAVA_SOURCES android/java/org/neui/test/ShaderGpuSmoke.java android/java/org/neui/ShaderSmokeSurface.java)
   if(CMAKE_HOST_UNIX)
+    # ON: the GPU-against-CPU pixel rows are printed, not asserted - for a GPU
+    # whose exactness was never measured (CI's software-rendered emulator).
+    # Never on by default; the run says so at its start.
+    option(NEUI_ANDROID_SHADER_SMOKE_REPORT_ONLY
+           "neui_shader_gpu_smoke_android: report GPU pixel differences instead of failing" OFF)
+    set(neui_smoke_args "")
+    if(NEUI_ANDROID_SHADER_SMOKE_REPORT_ONLY)
+      set(neui_smoke_args -- -e report_only 1)
+    endif()
     add_test(NAME neui_shader_gpu_smoke_android
              COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
                      org.neui.tests.shader_gpu_smoke/org.neui.test.ShaderGpuSmoke
-                     "${CMAKE_BINARY_DIR}/apk/neui_shader_gpu_smoke/neui_shader_gpu_smoke.apk")
+                     "${CMAKE_BINARY_DIR}/apk/neui_shader_gpu_smoke/neui_shader_gpu_smoke.apk" ${neui_smoke_args})
     set_tests_properties(neui_shader_gpu_smoke_android PROPERTIES TIMEOUT 300)
   endif()
 
@@ -792,6 +801,52 @@ if(ANDROID)
                        "${CMAKE_BINARY_DIR}/apk/neui_example/neui_example.apk")
       set_tests_properties(neui_android_about PROPERTIES RUN_SERIAL ON TIMEOUT 120)
     endif()
+  endif()
+
+  # neui_android_apk() called from a project that pulls neui in with
+  # add_subdirectory(): configure-only (tests/android/subproject/), host side.
+  # It passes the NDK's toolchain file on; a build configured without one
+  # (CMake's own Android support) skips it rather than configure the
+  # subproject for the host.
+  if(NEUI_ANDROID_JAR AND NOT CMAKE_TOOLCHAIN_FILE)
+    message(STATUS "neui: neui_android_subproject_configure not registered "
+                   "(no CMAKE_TOOLCHAIN_FILE to hand to the subproject)")
+  elseif(NEUI_ANDROID_JAR)
+    get_filename_component(neui_sdk_dir "${NEUI_ANDROID_JAR}" DIRECTORY)
+    get_filename_component(neui_sdk_dir "${neui_sdk_dir}" DIRECTORY)
+    get_filename_component(neui_sdk_dir "${neui_sdk_dir}" DIRECTORY)
+    add_test(NAME neui_android_subproject_configure
+             COMMAND ${CMAKE_COMMAND} -S "${CMAKE_CURRENT_SOURCE_DIR}/android/subproject"
+                     -B "${CMAKE_CURRENT_BINARY_DIR}/subproject" -G "${CMAKE_GENERATOR}"
+                     "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}" "-DANDROID_ABI=${ANDROID_ABI}"
+                     "-DANDROID_PLATFORM=${ANDROID_PLATFORM}" "-DANDROID_STL=${ANDROID_STL}"
+                     "-DNEUI_SOURCE_DIR=${PROJECT_SOURCE_DIR}" "-DNEUI_ANDROID_SDK=${neui_sdk_dir}"
+                     "-DNEUI_ANDROID_COMPILE_SDK=${NEUI_ANDROID_API}")
+    set_tests_properties(neui_android_subproject_configure PROPERTIES TIMEOUT 120
+                         PASS_REGULAR_EXPRESSION "subproject_app_apk configured")
+  endif()
+
+  # The timeouts above are about 3-4 times what a run takes on an arm64
+  # emulator on an Apple-silicon Mac. A slower device (CI's x86_64 emulator
+  # with software GL) scales them all: a ctest timeout is a SIGKILL, which
+  # skips instrument_run.sh's restore of the device settings.
+  set(NEUI_ANDROID_TEST_TIMEOUT_SCALE 1 CACHE STRING
+      "Whole-number factor applied to the TIMEOUT of every Android device test (not the host-side ones)")
+  if(NOT NEUI_ANDROID_TEST_TIMEOUT_SCALE MATCHES "^[1-9][0-9]*$")
+    message(FATAL_ERROR "NEUI_ANDROID_TEST_TIMEOUT_SCALE must be a whole number >= 1, not "
+                        "'${NEUI_ANDROID_TEST_TIMEOUT_SCALE}'")
+  endif()
+  if(NOT NEUI_ANDROID_TEST_TIMEOUT_SCALE EQUAL 1)
+    get_property(neui_android_tests DIRECTORY PROPERTY TESTS)
+    # Host-side checks run on this machine, not on the device: not scaled.
+    list(REMOVE_ITEM neui_android_tests neui_test_font_generator neui_android_subproject_configure)
+    foreach(t IN LISTS neui_android_tests)
+      get_test_property(${t} TIMEOUT to)
+      if(to)
+        math(EXPR to "${to} * ${NEUI_ANDROID_TEST_TIMEOUT_SCALE}")
+        set_tests_properties(${t} PROPERTIES TIMEOUT ${to})
+      endif()
+    endforeach()
   endif()
 endif()
 

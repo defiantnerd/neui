@@ -8,6 +8,7 @@ import android.graphics.Paint;
 import android.graphics.RecordingCanvas;
 import android.graphics.Rect;
 import android.graphics.RenderNode;
+import android.os.Debug;
 import android.system.Os;
 import android.util.Log;
 import android.view.Surface;
@@ -175,6 +176,13 @@ public final class NeuiSurfaceTarget {
   volatile int[] trackedRects;
   private long statsLogNs;
   private long[] statsLogged = new long[12];
+  // NEUI_DEBUG_PAINT_STATS also counts what the neui thread allocates on the
+  // Java heap between two presented frames (client code, JNI calls and the
+  // replay alike: ART's per-thread allocation counter) and the GCs per
+  // second. Counting is on only with the switch.
+  private long allocObjs, allocBytes;
+  private int allocCount0 = -1, allocSize0;
+  private long gcCount0 = -1;
   // Read at the first frame, not at class load: the intent's NEUI_* extras
   // become environment variables in NeuiActivity.onCreate, possibly after
   // this class was loaded.
@@ -714,7 +722,16 @@ public final class NeuiSurfaceTarget {
     return PRESENT_OK;
   }
 
+  // The first frame the process presents: one log line with the time since
+  // the process started (cold start to first frame, Stage 9).
+  private static boolean firstFrameLogged;
+
   private void noteFrame(boolean partial, int slot, int n, long replayNs, long drawNs, int emptied) {
+    if (!firstFrameLogged) {
+      firstFrameLogged = true;
+      Log.i(TAG, "first frame presented " + (android.os.SystemClock.elapsedRealtime()
+          - android.os.Process.getStartElapsedRealtime()) + " ms after the process started");
+    }
     if (partial) {
       ++statPartial;
       statOpsPartial += n;
@@ -730,25 +747,62 @@ public final class NeuiSurfaceTarget {
     lastKind = partial ? 2 : 1;
     lastSlot = slot;
     if (statsLog < 0) statsLog = flag("NEUI_DEBUG_PAINT_STATS") ? 1 : 0;
-    if (statsLog == 1) statsLog();
+    if (statsLog == 1) {
+      countAllocations();
+      statsLog();
+      // Whatever the log line allocated is not the next frame's.
+      allocCount0 = Debug.getThreadAllocCount();
+      allocSize0 = Debug.getThreadAllocSize();
+    }
+  }
+
+  @SuppressWarnings("deprecation")   // ART still counts; the only per-thread counter
+  private void countAllocations() {
+    if (allocCount0 < 0) {
+      Debug.startAllocCounting();
+      allocCount0 = Debug.getThreadAllocCount();
+      allocSize0 = Debug.getThreadAllocSize();
+      return;
+    }
+    allocObjs += Debug.getThreadAllocCount() - allocCount0;
+    allocBytes += Debug.getThreadAllocSize() - allocSize0;
+  }
+
+  private static long gcCount() {
+    try {
+      return Long.parseLong(Debug.getRuntimeStat("art.gc.gc-count"));
+    } catch (RuntimeException e) {
+      return -1;
+    }
   }
 
   private void statsLog() {
     long now = System.nanoTime();
-    if (statsLogNs == 0) { statsLogNs = now; snapshot(statsLogged); return; }
+    if (statsLogNs == 0) {
+      statsLogNs = now;
+      snapshot(statsLogged);
+      allocObjs = allocBytes = 0;
+      gcCount0 = gcCount();
+      return;
+    }
     if (now - statsLogNs < 1_000_000_000L) return;
     long[] cur = new long[statsLogged.length];
     snapshot(cur);
     long full = cur[0] - statsLogged[0], part = cur[1] - statsLogged[1];
+    long gc = gcCount();
     Log.i("neui-paint", String.format(java.util.Locale.ROOT,
         "frame %d: %d full (avg %.0f ints, replay %.2f ms, draw %.2f ms), "
-        + "%d partial (avg %.0f ints, replay %.2f ms, draw %.2f ms), %d patches emptied, %d refused at present",
+        + "%d partial (avg %.0f ints, replay %.2f ms, draw %.2f ms), %d patches emptied, %d refused at present; "
+        + "java heap on the neui thread: %.1f objects / %.0f B per frame; %d GC",
         frameId, full, avg(cur[4] - statsLogged[4], full), ms(cur[6] - statsLogged[6], full),
         ms(cur[8] - statsLogged[8], full), part, avg(cur[5] - statsLogged[5], part),
         ms(cur[7] - statsLogged[7], part), ms(cur[9] - statsLogged[9], part),
-        cur[3] - statsLogged[3], cur[2] - statsLogged[2]));
+        cur[3] - statsLogged[3], cur[2] - statsLogged[2],
+        avg(allocObjs, full + part), avg(allocBytes, full + part), gc - gcCount0));
     statsLogged = cur;
     statsLogNs = now;
+    allocObjs = allocBytes = 0;
+    gcCount0 = gc;
   }
 
   private void snapshot(long[] out) {
