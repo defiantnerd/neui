@@ -545,9 +545,30 @@ moves.
   a uniform), which the compiler cannot see through; tests NaN as
   `|x| != min(|x|, inf)`; makes comparisons, `min`, `max` and the select
   NaN-aware explicitly; computes `x / 0`, `0 / 0`, NaN operands and the root
-  of a negative as IEEE does; hides the literals 0 and 1 and the second of
-  two identical operands of `-`, `/` and `atan` behind the barrier, so
-  nothing is folded against a NaN or an infinity. Division and square root
+  of a negative as IEEE does. Against folds that are wrong for a NaN or an
+  infinity (`x - x` to 0, `x / x` to 1, `atan(x, x)`, `0 * x` to 0), it
+  hides: the literals 0 and +-1 behind the barrier, and the emitter's own
+  literal zeros in its helpers (a texel outside the bitmap, `exp2` below
+  -126); the result of every negation, every `abs` and every comparison
+  behind it too (measured: the compiler canonicalises negation and `abs`
+  before it merges equal expressions, so `(-i) * (-y) - i * y` and
+  `abs(-i) - abs(i)` folded, and it turned a comparison used as a number,
+  `float(c) * i`, into a select `c ? i : 0`, so 0 * inf came out 0); and the
+  second operand of `-`, `/` and `atan`
+  wherever the two are the same expression by the emitter's value numbering
+  (common subexpressions, commuted `+` / `*`, `x + c` against `x - (-c)` for
+  a literal, `min(x, x)`, a select with equal arms, `floor(floor(x))`).
+  **Tested, not proven**: the device smoke asserts exact results for its
+  probe rows and for about 350 generated expressions per run over negation,
+  `abs`, `+ - * /`, `atan`, comparisons as numbers, `step` and selects of
+  infinite, NaN and zero values, with algebraically equal rewrites and
+  comparison masks (when this was written: several thousand generated
+  expressions over many seeds, none differing); a fold another GPU compiler
+  finds through a rewrite this emulator's does not make cannot be ruled out.
+  One class is known to rest on this compiler's behaviour alone: a select,
+  `min` or `max` result feeding `-`, `/` or `atan` (`(c ? i : y) - i`,
+  `max(i, y) - i`) is exact here, but a compiler that moves the arithmetic
+  into the select's arms could fold one arm. Division and square root
   are corrected towards the correctly rounded result by one Newton step from
   the exact residual, for magnitudes in [1e-20, 1e30]; one step is not proven
   correctly rounded for every operand, and outside that range the GPU's own
@@ -558,7 +579,7 @@ moves.
   negative and comparisons on it, `log` of 0 or a negative, `x / 0`, `0 / 0`,
   the sign of zero, `mod(x, 0)`, NaN through vectors, `min` / `max` with one
   NaN operand in either order, infinities through `-`, `/`, `atan`, `sin`,
-  `exp`, `fract`, `mod`). **Not exact there:** denormals - the GPU flushes
+  `exp`, `fract`, `mod`, comparison masks times an infinity or a NaN). **Not exact there:** denormals - the GPU flushes
   them to zero, so a value that passes through the denormal range comes out
   differently (a chain `t * 1e-30 * 1e-10 * 1e30 * 1e10` differs on almost
   every pixel); and anything another device's compiler or hardware does

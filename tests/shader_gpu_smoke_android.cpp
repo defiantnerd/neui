@@ -329,6 +329,742 @@ vec4 main(vec2 p) {
   float z = sqrt(p.x - 40.0);
   return vec4(isn(z * zero), z * zero + 0.6, 0.3, 1.0);
 })" },
+  // x + (-x) for equal values (one is folded to 0 by the GPU
+  // compiler for an infinite or NaN x, also when the two are separate
+  // expressions it can prove equal), x / (-x); a -0.0 literal keeping its
+  // sign; +-1 literals whose fold would cancel an infinity.
+  { "R3_inf_neg_add", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float i1 = 1.0 / x, i2 = 1.0 / x;
+  float z = sqrt(p.y - 30.0);
+  return vec4(isn(i1 + (-i2)), isn(-i1 + i2) * 0.5 + isn(z + (-z)) * 0.25, isn(i1 / (-i2)) * 0.5 + isn(-z / z) * 0.25, 1.0);
+})" },
+  { "R3_negzero_literal", R"(
+vec4 main(vec2 p) {
+  float m = (floor(p.y) + 1.0) * -0.0;
+  float n = -0.0 * (floor(p.x) + 1.0);
+  return vec4(1.0 / m < 0.0 ? 1.0 : 0.25, 1.0 / n > 0.0 ? 0.75 : 0.125, (m + -0.0) * 1e30 + 0.5, 1.0);
+})" },
+  { "R3_one_literal", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float i = 1.0 / x;
+  float z = sqrt(p.y - 30.0);
+  return vec4(isn(i * 1.0 - i), isn(i + i * -1.0) * 0.5 + isn(z * 1.0 - z) * 0.25, isn(i / 1.0 - i) * 0.5 + isn(-1.0 * i + i) * 0.25, 1.0);
+})" },
+  // Equalities the compiler finds after canonicalising negation and abs
+  // ((-i) * (-y) as i * y, abs(-i) as abs(i)): without the barrier on
+  // negation and abs results these fold, 255 levels on the infinite column.
+  { "P_negmul", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  return vec4(isn((-i) * (-y) - i * y), 0.5, 0.25, 1.0);
+})" },
+  { "P_addneg_sub", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  return vec4(isn((i + (-y)) - (i - y)), 0.5, 0.25, 1.0);
+})" },
+  { "P_subneg_add", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  return vec4(isn((i - (-y)) - (i + y)), 0.5, 0.25, 1.0);
+})" },
+  { "P_negsub", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  return vec4(isn(((-i) - (-y)) - (y - i)), 0.5, 0.25, 1.0);
+})" },
+  { "P_negmul_lit", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  return vec4(isn((-i) * 1.5 - i * (-1.5)), 0.5, 0.25, 1.0);
+})" },
+  { "P_abs_neg", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  return vec4(isn(abs(-i) - abs(i)), 0.5, 0.25, 1.0);
+})" },
+  { "P_abs_neg_div", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  return vec4(isn(abs(-i) / abs(i)), 0.5, 0.25, 1.0);
+})" },
+  { "P_swap_sub", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  return vec4(isn((i - y) + (y - i)), 0.5, 0.25, 1.0);
+})" },
+  { "P_max_comm", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  return vec4(isn(max(i, y) - max(y, i)), 0.5, 0.25, 1.0);
+})" },
+  { "P_negneg_mul", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  return vec4(isn((-i) * (-i) - i * i), 0.5, 0.25, 1.0);
+})" },
+  { "P_neg_sq_div", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  return vec4(isn(((-i) * (-i)) / (i * i)), 0.5, 0.25, 1.0);
+})" },
+  { "P_neg_floor", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  return vec4(isn(floor(-(-i)) - floor(i)), 0.5, 0.25, 1.0);
+})" },
+  { "P_negmul_one", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  return vec4(isn((-i) * y + i * y), 0.5, 0.25, 1.0);
+})" },
+  { "P_atan_opp", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  float v = atan(i, -i);
+  return vec4(isn(v), fract(abs(v) * 0.125), 0.25, 1.0);
+})" },
+  { "P_atan_abs", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  float v = atan(abs(i), i);
+  return vec4(isn(v), fract(abs(v) * 0.125), 0.25, 1.0);
+})" },
+  { "P_atan_ctl", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  float v = atan(i, i);
+  return vec4(isn(v), fract(abs(v) * 0.125), 0.25, 1.0);
+})" },
+  { "P_ctl_same", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  float v = i * y - y * i;
+  return vec4(isn(v), fract(abs(v) * 0.125), 0.25, 1.0);
+})" },
+  // x + c and x - (-c) for a literal c: the compiler merges them (found by
+  // the generated expressions); min(x, x), a select with equal arms and
+  // floor(floor(x)) against x / floor(x).
+  { "R3_addlit", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  return vec4(isn((i + (-2.5)) - (i - 2.5)), isn((y + i - 0.5) / (i + y + (-0.5))),
+              isn(atan(i + 2.0, i - (-2.0))), 1.0);
+})" },
+  { "R3_same_arms", NSL_ISN R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0;
+  float y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  float s = y < 3.0 ? i : i;
+  return vec4(isn(min(i, i) - i), isn(s - i), isn(floor(floor(i)) - floor(i)), 1.0);
+})" },
+  // More probes (comparison results as numbers, selects, min / max, clamp,
+  // step, the helpers): a comparison's 0 / 1 multiplied into an infinity or
+  // a NaN must stay NaN (0 * inf); the select / min / max forms are exact on
+  // this compiler without special treatment.
+  { "Q_sel_sub", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = (p.y > 20.0 ? i : y) - i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_sel_div", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = (p.y > 20.0 ? i : y) / i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_sel_atan", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = atan(p.y > 20.0 ? i : y, i);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_sel_swapped", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = (p.y > 20.0 ? i : y) - (p.y <= 20.0 ? y : i);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_sel_not", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = (p.y > 20.0 ? i : y) - (!(p.y > 20.0) ? y : i);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_max_sub", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = max(i, y) - i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_max_div", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = max(i, y) / i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_min_negsub", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = min(-i, y) + i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_min_neg2", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = min(-i, y) - (-i);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_atan_max", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = atan(max(i, y), i);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_clamp_sub", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = clamp(y, -3.0, i) - i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_step_mul", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = step(20.0, p.y) * i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_cmp_mul", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = float(p.y > 20.0) * i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_step_mul_nan", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = step(40.0, p.y) * z;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_cmp_add", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = (i * 0.0 * 0.0 + float(p.y > 20.0)) - i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_mix", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = mix(i, y, step(20.0, p.y));
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_sign", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = sign(i) * abs(i) - i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_fract", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = fract(i);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_floor_sub", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = i - floor(i);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_mod", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = mod(i, 3.0);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_mod2", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = mod(y, i);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_sqrt_two", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = sqrt(big) * sqrt(big * 3.0);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_sqrt_inf", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = sqrt(i) * sqrt(i) - i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_sqrt_sq", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = sqrt(i * i) - abs(i);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_assoc", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = (i + y) + (-i);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_assoc2", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = (i + 1.5) - i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_distrib", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = (i * y + i * 2.0) - i * (y + 2.0);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_halfdouble", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = i * 0.5 * 2.0 - i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_addsub", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = (i - 0.5 + 0.5) - i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_exp", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = exp(y * 40.0) - exp(y * 40.0);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_log", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = log(i) - log(i);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_pow", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = pow(abs(y) + 1.0, i) - pow(abs(y) + 1.0, i);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_sincos", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = sin(i) + cos(i) * 0.0;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_length", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = length(v) - length(v.xy);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_dot", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = dot(v, v.yx) - dot(v.yx, v);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_swizzle", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = v.x - v.yx.y;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_cmp_self", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = float(i == i) + float(z == z) * 2.0 + float(i >= i) * 4.0;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_minmax_pair", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = (min(i, y) + max(i, y)) - (i + y);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_abs_max", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = abs(i) - max(i, -i);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_cmp_split", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = (i * float(y > 0.0) + i * float(y <= 0.0)) - i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_sel_mul", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = (p.y > 20.0 ? 2.0 : 0.5) * i - (p.y > 20.0 ? i * 2.0 : i * 0.5);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_max_self_sum", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = max(i, y) - max(y, max(i, y));
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q_floor_cmp", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = floor(i) - (i == floor(i) ? i : floor(i));
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q2_exp2_zero", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float e = exp2(y - 300.0) * i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q2_exp2_zero_nan", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float e = exp2(y - 300.0) * z;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q2_cmp_mul_nan", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float e = float(p.y > 40.0) * z;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q2_cmp_mul_r", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float e = i * float(p.y > 20.0);
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q2_not_mul", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float e = float(!(p.y > 20.0)) * i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q2_and_mul", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float e = float(p.y > 20.0 && p.x > 10.0) * i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q2_eq_mul", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float e = float(y == 3.0) * i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q2_cmp_sel_ctl", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float e = (p.y > 20.0 ? 1.0 : 0.0) * i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q2_cmp_add_negzero", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float e = 1.0 / ((-0.0 * (y + 100.0)) + float(p.y > 20.0));
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
+  { "Q2_cmp_sub", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float e = i * 0.0 + (float(p.y > 20.0) - float(p.y > 20.0)) * i;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
   { "R_mix_clamp_step", R"(
 vec4 main(vec2 p) {
   float z = sqrt(p.x - 40.0);
@@ -459,6 +1195,19 @@ vec3 bits(float q) {
 }
 )"
 const Src k_bits[] = {
+  // sqrt of values beyond 1e30: the GPU's own sqrt stands there (not
+  // corrected), so the result is reported, not asserted.
+  { "Q_sqrt_outside_range", NSL_ISN R"(
+float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0) + min(abs(e), 1.0) * 0.0625; }
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x, z = sqrt(p.y - 30.0);
+  float big = p.x * 1e33;
+  vec2 v = vec2(i, y);
+  float e = sqrt(big) * sqrt(big) - big;
+  return vec4(cls(e), isn(e), fract(abs(e) * 0.125), 1.0);
+}
+)" },
   { "div_bits", NSL_BITS R"(
 vec4 main(vec2 p) {
   float a = exp2(sin(p.x * 12.9898 + p.y * 78.233) * 30.0) * (1.0 + fract(p.x * 0.618));
@@ -486,6 +1235,17 @@ vec4 main(vec2 p) {
 // Programs that sample bitmaps: the Windows test's four, and the example's
 // three (with bitmaps like the ones it bakes).
 const Src k_textured[] = {
+  // A texel read outside a border sampler is 0; times an infinity it must
+  // stay NaN (0 * inf), not fold to 0.
+  { "tex_border_times_inf", R"(
+#pragma neui sampler t border nearest
+uniform sampler2D t;
+float isn(float v) { return v != v ? 1.0 : 0.0; }
+vec4 main(vec2 p) {
+  float i = 1.0 / (floor(p.x) - 48.0);
+  float o = texture2D(t, vec2(-1.0, -1.0)).r;
+  return vec4(isn(o * i), isn(i * texture2D(t, vec2(2.0, 0.5)).g), 0.25, 1.0);
+})" },
   // One channel each, so that linear filtering and every edge mode run on
   // the GPU under the compile-cost limit (a full RGBA linear read is over it;
   // repeat is tested with nearest, linear with clamp).
@@ -818,6 +1578,20 @@ bool frame3(neui_render_ctx_t ctx, F draw, std::vector<uint8_t>& out, long& nois
 
 std::string g_table;
 
+// NEUI_SMOKE_REPORT_ONLY (-e report_only 1; the CMake option
+// NEUI_ANDROID_SHADER_SMOKE_REPORT_ONLY, set by CI): the GPU-against-CPU pixel
+// comparisons are printed but not asserted - for a GPU where bit-exactness was
+// never measured (CI's software-rendered emulator). Every other check still
+// counts. Said loudly at the start and the end of the run, never silent.
+bool report_only()
+{
+  static const bool on = [] {
+    const char* v = std::getenv("NEUI_SMOKE_REPORT_ONLY");
+    return v && *v && std::strcmp(v, "0") != 0;   // "-e report_only 0" is off
+  }();
+  return on;
+}
+
 void row(const char* what, const Stats& s, bool expect_ok = true)
 {
   char buf[256];
@@ -825,11 +1599,11 @@ void row(const char* what, const Stats& s, bool expect_ok = true)
   std::snprintf(buf, sizeof buf, "| %-30s | %7ld | %3d | %7.3f%% | %6.3f%% | %6.3f%% | %6.3f%% | %5ld | %5ld | %s |",
                 what, s.total, s.maxd, double(s.hist[1]) * t, double(s.hist[2]) * t,
                 double(s.hist[3] + s.hist[4]) * t, double(s.hist[5]) * t, s.spill, s.noise,
-                s.ok() ? "ok" : (expect_ok ? "FAIL" : "over the bar"));
+                s.ok() ? "ok" : (expect_ok ? (report_only() ? "FAIL (report-only)" : "FAIL") : "over the bar"));
   say("%s", buf);
   g_table += buf;
   g_table += '\n';
-  if (expect_ok && !s.ok()) ++g_failures;
+  if (expect_ok && !s.ok() && !report_only()) ++g_failures;
 }
 
 void header()
@@ -953,6 +1727,7 @@ std::string opcal_body(const char* kind, int n, unsigned seed)
     else if (K == "minmax") std::snprintf(b, sizeof b, "  v = min(max(v, w * %.3f), p.x);\n", c);
     else if (K == "cmp") std::snprintf(b, sizeof b, "  v = v < w * %.3f ? w : p.x - v;\n", c);
     else if (K == "floorabs") std::snprintf(b, sizeof b, "  v = abs(floor(-v)); v = -floor(abs(v)) + %.3f;\n", c);
+    else if (K == "neg") std::snprintf(b, sizeof b, "  v = -(v * %.3f); w = -(w - v); v = -v - w;\n", c);
     else if (K == "sel")
       std::snprintf(b, sizeof b, "  v = v > w ? (w > p.x ? p.y : w) : (v == p.y ? p.x : -v); w = w >= v ? v * %.3f : -w;\n", c);
     else if (K == "mixed")
@@ -992,7 +1767,7 @@ void opcal_table(neui_render_ctx_t ctx)
   neui_hwui_backend::set_scale(ctx, 1.0f);
   const unsigned seed = unsigned(std::chrono::steady_clock::now().time_since_epoch().count() / 1000) % 1000000u;
   const char* kinds[] = { "add", "loadadd", "div", "sqrt", "sin", "exp2", "log2", "atan", "minmax", "cmp", "floorabs",
-                          "nest", "sel", "mixed", "branch" };
+                          "nest", "sel", "mixed", "branch", "neg" };
   const int sizes[] = { 20, 60 };
   say("| shape | lines | pixel ops | agsl_cost | cold ms | mix |");
   say("|---|---|---|---|---|---|");
@@ -1027,7 +1802,7 @@ void opcal_table(neui_render_ctx_t ctx)
     // Every shape at the largest size the library still sends to the GPU:
     // the validation of k_agsl_max_cost (each must stay within the budget).
     const char* all[] = { "add", "loadadd", "div", "sqrt", "sin", "exp2", "log2", "atan", "minmax", "cmp",
-                          "floorabs", "nest", "sel", "mixed", "branch", "tex", "texn" };
+                          "floorabs", "nest", "sel", "mixed", "branch", "neg", "tex", "texn" };
     for (const char* k : all) {
       int lo = 0;
       for (int n = 1; n <= 2000; n = n < 8 ? n + 1 : n + n / 8) {
@@ -1041,8 +1816,8 @@ void opcal_table(neui_render_ctx_t ctx)
     }
     return;
   }
-  if (const char* sweep = std::getenv("NEUI_SMOKE_SWEEP")) {  // -e sweep <kind>: sizes 5..120
-    for (int n : { 5, 10, 15, 20, 25, 30, 35, 40, 50, 60, 70, 80, 90, 100, 120 })
+  if (const char* sweep = std::getenv("NEUI_SMOKE_SWEEP")) {  // -e sweep <kind>: sizes 5..200
+    for (int n : { 5, 10, 15, 20, 25, 30, 35, 40, 50, 60, 70, 80, 90, 100, 120, 150, 200 })
       run(std::string(sweep) + "x" + std::to_string(n), opcal_body(sweep, n, seed + idx++), n);
     return;
   }
@@ -1053,6 +1828,195 @@ void opcal_table(neui_render_ctx_t ctx)
   for (int n : { 150, 230 }) run("loadaddx" + std::to_string(n), opcal_body("loadadd", n, seed + idx++), n);
   for (int n : { 100, 140 }) run("nestx" + std::to_string(n), opcal_body("nest", n, seed + idx++), n);
   for (int n : { 300, 600 }) run("floorabsx" + std::to_string(n), opcal_body("floorabs", n, seed + idx++), n);
+}
+
+
+// ---- Generated expressions ---------------------------------------------------
+// The GPU compiler folds x - x, x / x, x + (-x) and the like after it has
+// merged equal expressions and canonicalised negation and abs - wrong for an
+// infinity or a NaN. Hand-written probes found the patterns one at a time;
+// this check generates them: a random tree T over {neg, abs, +, -, *, /, atan}
+// of values that are infinite in a column (i), NaN in a band (z) or zero in a
+// row (y), an algebraically equal T' made by random rewrites (commuting,
+// -(-x), a - b as a + (-b), (-a) * (-b), abs(-x), -(a - b) as b - a ...), and
+// one of T - T', T / T', T + (-T'), atan(T, T'), atan(T, -T'),
+// atan(abs(T), T') - or, one time in four, an unrelated pair. Three
+// expressions per program, each classified per channel (NaN, sign, huge,
+// magnitude), compared with the CPU executor at 1x, max 0 asserted.
+// NEUI_SMOKE_GEN_SEED / NEUI_SMOKE_GEN_COUNT change the seed / program count.
+struct GenRng {
+  uint32_t s;
+  uint32_t next() { s = s * 1664525u + 1013904223u; return s >> 8; }
+  int pick(int n) { return int(next() % uint32_t(n)); }
+};
+
+struct GenNode {
+  char op;  // 'l' leaf, 'n' neg, 'a' abs, '+', '-', '*', '/', 't' atan,
+            // '<' / 'g' / '=' float(a < b) / float(a >= b) / float(a == b),
+            // 's' step(a, b), '?' a > b ? a : b
+  std::string leaf;
+  std::shared_ptr<GenNode> a, b;
+};
+using GenP = std::shared_ptr<GenNode>;
+
+GenP gen_leaf(GenRng& r)
+{
+  static const char* const leaves[] = { "i", "i", "y", "z", "1.5", "-0.5", "2.0", "i", "1.0", "-1.0" };
+  auto n = std::make_shared<GenNode>();
+  n->op = 'l';
+  n->leaf = leaves[r.pick(10)];
+  return n;
+}
+
+GenP gen_un(char op, GenP x) { auto n = std::make_shared<GenNode>(); n->op = op; n->a = x; return n; }
+GenP gen_bin(char op, GenP x, GenP y) { auto n = std::make_shared<GenNode>(); n->op = op; n->a = x; n->b = y; return n; }
+
+GenP gen_tree(GenRng& r, int depth)
+{
+  if (depth <= 0 || r.pick(4) == 0) return gen_leaf(r);
+  static const char ops[] = { 'n', 'a', '+', '-', '*', '/', 't', '*', '+', '<', 'g', '=', 's', '?' };
+  const char op = ops[r.pick(14)];
+  if (op == 'n' || op == 'a') return gen_un(op, gen_tree(r, depth - 1));
+  return gen_bin(op, gen_tree(r, depth - 1), gen_tree(r, depth - 1));
+}
+
+// An algebraically equal tree (equal for finite values; the CPU's IEEE
+// result is what the GPU must match either way).
+GenP gen_rewrite(GenRng& r, const GenP& t)
+{
+  if (t->op == 'l') return r.pick(5) == 0 ? gen_un('n', gen_un('n', t)) : t;
+  GenP a = gen_rewrite(r, t->a);
+  GenP b = t->b ? gen_rewrite(r, t->b) : nullptr;
+  const int k = r.pick(4);
+  switch (t->op) {
+    case 'n':
+      if (a->op == '-' && k == 0) return gen_bin('-', a->b, a->a);   // -(p - q) = q - p
+      return gen_un('n', a);
+    case 'a': return k == 0 ? gen_un('a', gen_un('n', a)) : gen_un('a', a);
+    case '+':
+      if (k == 0) return gen_bin('+', b, a);
+      if (k == 1) return gen_bin('-', a, gen_un('n', b));
+      return gen_bin('+', a, b);
+    case '-':
+      if (k == 0) return gen_bin('+', a, gen_un('n', b));
+      if (k == 1) return gen_un('n', gen_bin('-', b, a));
+      return gen_bin('-', a, b);
+    case '*':
+      if (k == 0) return gen_bin('*', b, a);
+      if (k == 1) return gen_bin('*', gen_un('n', a), gen_un('n', b));
+      return gen_bin('*', a, b);
+    case '/':
+      if (k == 0) return gen_bin('/', gen_un('n', a), gen_un('n', b));
+      if (k == 1 && b->op == 'l' && (b->leaf == "2.0" || b->leaf == "-0.5")) {
+        // x / 2 = x * 0.5 and x / -0.5 = x * -2, exactly.
+        auto c = std::make_shared<GenNode>();
+        c->op = 'l';
+        c->leaf = b->leaf == "2.0" ? "0.5" : "-2.0";
+        return gen_bin('*', a, c);
+      }
+      return gen_bin('/', a, b);
+    case 't': return gen_bin('t', a, b);
+    default: return gen_bin(t->op, a, b);  // comparisons, step, select
+  }
+}
+
+std::string gen_text(const GenP& t)
+{
+  switch (t->op) {
+    case 'l': return t->leaf[0] == '-' ? "(" + t->leaf + ")" : t->leaf;
+    case 'n': return "(-" + gen_text(t->a) + ")";
+    case 'a': return "abs(" + gen_text(t->a) + ")";
+    case 't': return "atan(" + gen_text(t->a) + ", " + gen_text(t->b) + ")";
+    case '<': return "float(" + gen_text(t->a) + " < " + gen_text(t->b) + ")";
+    case 'g': return "float(" + gen_text(t->a) + " >= " + gen_text(t->b) + ")";
+    case '=': return "float(" + gen_text(t->a) + " == " + gen_text(t->b) + ")";
+    case 's': return "step(" + gen_text(t->a) + ", " + gen_text(t->b) + ")";
+    case '?': {
+      const std::string x = gen_text(t->a), y = gen_text(t->b);
+      return "(" + x + " > " + y + " ? " + x + " : " + y + ")";
+    }
+    default: return "(" + gen_text(t->a) + " " + t->op + " " + gen_text(t->b) + ")";
+  }
+}
+
+std::string gen_expr(GenRng& r)
+{
+  GenP t = gen_tree(r, 1 + r.pick(3));
+  GenP u = r.pick(4) == 0 ? gen_tree(r, 1 + r.pick(2)) : gen_rewrite(r, t);
+  const std::string a = gen_text(t), b = gen_text(u);
+  // A comparison mask (0 or 1) times a value that may be infinite or NaN:
+  // 0 * inf is NaN, not 0.
+  const std::string m = "float(" + gen_text(gen_tree(r, 1)) + (r.pick(2) ? " < " : " >= ") + gen_text(gen_tree(r, 1)) + ")";
+  switch (r.pick(9)) {
+    case 6: return m + " * " + a;
+    case 7: return b + " * " + m + " + " + a;
+    case 8: return "step(" + a + ", " + b + ") * " + gen_text(gen_tree(r, 1));
+    case 0: return a + " - " + b;
+    case 1: return a + " / " + b;
+    case 2: return a + " + (-" + b + ")";
+    case 3: return "atan(" + a + ", " + b + ")";
+    case 4: return "atan(" + a + ", -" + b + ")";
+    default: return "atan(abs(" + a + "), " + b + ")";
+  }
+}
+
+void generated_check(neui_render_ctx_t ctx)
+{
+  neui_hwui_backend::set_scale(ctx, 1.0f);
+  const char* sv = std::getenv("NEUI_SMOKE_GEN_SEED");
+  const char* cv = std::getenv("NEUI_SMOKE_GEN_COUNT");
+  GenRng r{ sv ? uint32_t(std::strtoul(sv, nullptr, 10)) : 20261221u };
+  const int programs = cv ? std::atoi(cv) : 120;
+  int ran = 0, cpu = 0, failed = 0;
+  long pixels = 0;
+  for (int k = 0; k < programs; ++k) {
+    std::string src =
+      "float isn(float v) { return v != v ? 1.0 : 0.0; }\n"
+      "float cls(float e) { return isn(e) * 0.5 + (e < 0.0 ? 0.25 : 0.0) + (abs(e) > 1e30 ? 0.125 : 0.0)"
+      " + min(abs(e), 1.0) * 0.0625; }\n"
+      "vec4 main(vec2 p) {\n"
+      "  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;\n"
+      "  float i = 1.0 / x, z = sqrt(p.y - 30.0);\n";
+    std::string e[3];
+    for (auto& s : e) s = gen_expr(r);
+    src += "  return vec4(cls(" + e[0] + "), cls(" + e[1] + "), cls(" + e[2] + "), 1.0);\n}\n";
+    char name[32];
+    std::snprintf(name, sizeof name, "gen_%03d", k);
+    nsl::CompileResult cr = nsl::compile(src.data(), src.size(), name);
+    if (!cr.program) { say("FAIL: generated %s does not compile: %s", name, cr.error.c_str()); ++g_failures; continue; }
+    Case c;
+    c.name = name;
+    c.prog = cr.program;
+    if (!nsl::agsl_cpu_reason(*c.prog).empty()) { ++cpu; continue; }
+    const std::string agsl = nsl::emit_agsl(*c.prog);
+    c.gpu = g_be->create_shader_program(NEUI_SHADER_LANG_AGSL, agsl.data(), agsl.size());
+    if (!c.gpu) { say("FAIL: generated %s: no GPU program", name); ++g_failures; continue; }
+    nsl::Draw d;
+    d.x = 3.0f; d.y = 2.0f; d.w = 96.0f; d.h = 64.0f; d.scale = 1.0f;
+    nsl::Placement pl;
+    const std::vector<uint8_t> cpu_px = cpu_image(*c.prog, d, pl);
+    long noise = 0;
+    std::vector<uint8_t> px;
+    if (!frame3(ctx, [&] { return gpu_draw(ctx, c, d); }, px, noise)) {
+      say("FAIL: generated %s not drawn", name);
+      ++g_failures;
+    } else {
+      Stats st = compare(px, cpu_px, pl);
+      pixels += st.total;
+      ++ran;
+      if (!st.ok()) {
+        ++failed;
+        if (!report_only()) ++g_failures;
+        say("FAIL: generated %s differs (max %d):\n  r: %s\n  g: %s\n  b: %s", name, st.maxd, e[0].c_str(),
+            e[1].c_str(), e[2].c_str());
+      }
+    }
+    g_be->destroy_shader_program(c.gpu);
+  }
+  say("generated expressions: %d programs (%d expressions) compared on the GPU, %d over the cost limit "
+      "(CPU, skipped), %d differ, %ld pixels",
+      ran, ran * 3, cpu, failed, pixels);
+  check(ran >= programs * 3 / 4, "most generated programs run on the GPU");
 }
 
 void compile_table(neui_render_ctx_t ctx)
@@ -1245,12 +2209,22 @@ void run_smoke(int sdk)
     g_env->DeleteGlobalRef(target);
     return;
   }
+  if (std::getenv("NEUI_SMOKE_GEN_ONLY")) {
+    generated_check(ctx);
+    g_be->destroy_context(ctx);
+    g_env->DeleteGlobalRef(target);
+    return;
+  }
   if (const char* e = std::getenv("NEUI_SMOKE_EXPERIMENT")) {
     experiment(ctx, e);
     g_be->destroy_context(ctx);
     g_env->DeleteGlobalRef(target);
     return;
   }
+
+  if (report_only())
+    say("REPORT-ONLY (NEUI_ANDROID_SHADER_SMOKE_REPORT_ONLY): GPU pixels against the CPU are printed, not asserted");
+  generated_check(ctx);
 
   std::vector<Case> cases, textured;
   for (const Src& s : k_corpus) {
@@ -1819,10 +2793,11 @@ void run_smoke(int sdk)
     }
     row(textured[k].name, per_tex[k]);
   }
-  // row() counted failures again; the per-scale rows already did.
-  for (size_t k = 0; k < cases.size(); ++k)
+  // row() counted failures again; the per-scale rows already did (neither
+  // counts in report-only mode).
+  for (size_t k = 0; k < cases.size() && !report_only(); ++k)
     if (cases[k].reason.empty() && !cases[k].report_only && !per_case[k].ok()) --g_failures;
-  for (size_t k = 0; k < textured.size(); ++k)
+  for (size_t k = 0; k < textured.size() && !report_only(); ++k)
     if (textured[k].reason.empty() && !per_tex[k].ok()) --g_failures;
 
   for (Case& c : cases) if (c.gpu) g_be->destroy_shader_program(c.gpu);
@@ -1857,8 +2832,10 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_neui_test_ShaderGpuSmoke_nativeRun
   g_rgba = static_cast<jbyteArray>(env->NewGlobalRef(env->NewByteArray(g_w * g_h * 4)));
   run_smoke(sdk);
   env->DeleteGlobalRef(g_rgba);
-  char tail[64];
-  std::snprintf(tail, sizeof tail, g_failures ? "SMOKE FAILED (%d)" : "SMOKE OK", g_failures);
+  char tail[96];
+  const char* ro = report_only() ? " - REPORT-ONLY: GPU pixel rows not asserted" : "";
+  if (g_failures) std::snprintf(tail, sizeof tail, "SMOKE FAILED (%d)%s", g_failures, ro);
+  else std::snprintf(tail, sizeof tail, "SMOKE OK%s", ro);
   say("%s", tail);
   return env->NewStringUTF(g_report.c_str());
 }

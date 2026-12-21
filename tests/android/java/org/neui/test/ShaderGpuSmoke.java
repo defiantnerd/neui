@@ -49,6 +49,15 @@ public final class ShaderGpuSmoke extends Instrumentation {
     if (arguments != null && arguments.getString("seed") != null) {
       try { android.system.Os.setenv("NEUI_SMOKE_SEED", arguments.getString("seed"), true); } catch (Exception e) { }
     }
+    // -e gen_only 1: only the generated-expression check; -e gen_seed <n> /
+    // -e gen_count <n>: its seed and program count.
+    String[][] gen = { { "gen_only", "NEUI_SMOKE_GEN_ONLY" }, { "gen_seed", "NEUI_SMOKE_GEN_SEED" },
+                       { "gen_count", "NEUI_SMOKE_GEN_COUNT" }, { "report_only", "NEUI_SMOKE_REPORT_ONLY" } };
+    for (String[] g : gen) {
+      if (arguments != null && arguments.getString(g[0]) != null) {
+        try { android.system.Os.setenv(g[1], arguments.getString(g[0]), true); } catch (Exception e) { }
+      }
+    }
     // -e experiment <device path>: probe an AGSL file instead (diagnostics).
     if (arguments != null && arguments.getString("experiment") != null) {
       try {
@@ -68,7 +77,9 @@ public final class ShaderGpuSmoke extends Instrumentation {
       s = new ShaderSmokeSurface(320, 240);
       String report = nativeRun(s, Build.VERSION.SDK_INT);
       result.putString(REPORT_KEY_STREAMRESULT, report + "\n");
-      if (report.trim().endsWith("SMOKE OK")) code = Activity.RESULT_OK;
+      String last = report.trim();
+      last = last.substring(last.lastIndexOf('\n') + 1);
+      if (last.startsWith("SMOKE OK")) code = Activity.RESULT_OK;
     } catch (Throwable t) {
       result.putString(REPORT_KEY_STREAMRESULT, "SMOKE FAILED: " + t + "\n");
     } finally {

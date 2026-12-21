@@ -732,7 +732,10 @@ case NEUI_EVENT_WIDGET_PAINT:
   99.9% of pixels. A pixel exactly on a hard edge (`step`, a comparison,
   `floor`) can land on the other side.
 - **Fidelity, Android:** bit-exact with the CPU on the emulator (the only GPU
-  measured), NaN and infinity cases included. Not exact: values that pass
+  measured), NaN and infinity cases included - as far as tested: the probe
+  rows and generated expressions of the device smoke; another GPU's compiler
+  may fold an expression against NaN or infinity that the emulator's does
+  not. Not exact: values that pass
   through the denormal range (below about 1.2e-38; the GPU flushes them to
   zero), and division / square root with operands beyond 1e30 or below 1e-20,
   where the GPU's own operation is used (last bits).
@@ -750,7 +753,8 @@ case NEUI_EVENT_WIDGET_PAINT:
   pairs, 15-20 divisions, square roots or `sin` / `cos`, 10 `exp2` / `exp` /
   `pow`, 5 `log2` / `log` / `atan`, one linear-filtered `texture2D` of one
   channel or three nearest ones; a mix spends from the same budget.
-  `floor` / `abs` / negation are cheap. Shaders that use `neui_noise` /
+  `floor` is cheap; a negation or an `abs` costs about what an addition does
+  (each goes through the same barrier). Shaders that use `neui_noise` /
   `neui_hash` always run on the CPU on Android (it has no integer
   operations).
 - **NaN and division by zero:** the CPU follows IEEE (§10 of the spec; a
@@ -871,8 +875,9 @@ How to keep it cheap:
   a loop multiplies its body.
 - **Move work to uniforms.** Anything that does not depend on `p` runs once
   per draw (§4.1).
-- **Size effects for the CPU.** macOS, iOS and Linux always run shaders on
-  the CPU. The Windows GPU path buys headroom, not a different look.
+- **Size effects for the CPU.** macOS, iOS, Linux and the web always run
+  shaders on the CPU, and Android below 13 or for a shader it keeps there.
+  The Windows and Android GPU paths buy headroom, not a different look.
 - **Sample instead of computing** what does not depend on the inputs: a
   baked noise tile, a palette, a normal map. Each sample costs about 80
   operations, so many-tap effects (blurs) belong in a bake.

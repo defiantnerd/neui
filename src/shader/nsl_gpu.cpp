@@ -13,9 +13,12 @@
 
 #include "nsl_ir.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -484,7 +487,7 @@ std::string agsl_helpers(uint32_t used) {
       s += "  p = " + ADD(MUL("p", "f"), A(c)) + ";\n";
     s += "  float r = " + MUL("p", "n_pow2(n < 128.0 ? n : 127.0)") + ";\n"
          "  r = n == 128.0 ? r * 2.0 : r;\n"
-         "  r = x < -126.0 ? 0.0 : r;\n"
+         "  r = x < -126.0 ? n_b(0.0) : r;\n"  // an opaque 0, as in main
          "  r = x >= 128.0 ? n_k.x : r;\n"
          "  return n_nan(x) ? x : r;\n"
          "}\n";
@@ -600,7 +603,7 @@ std::string agsl_texel_helpers(const Program& p) {
     const std::string n = std::to_string(i);
     s += "float4 n_texel" + n + "(float xf, float yf) {\n"
          "  float w = n_ts" + n + ".x, h = n_ts" + n + ".y;\n"
-         "  if (w < 1.0) return float4(0.0);\n"
+         "  if (w < 1.0) return float4(n_b(0.0));\n"
          "  float x = n_tc(xf), y = n_tc(yf);\n";
     switch (p.sampler_list[i].wrap) {
       case Wrap::CLAMP:
@@ -612,7 +615,7 @@ std::string agsl_texel_helpers(const Program& p) {
              "  y = n_wrap(y, h);\n";
         break;
       default:
-        s += "  if (x < 0.0 || x >= w || y < 0.0 || y >= h) return float4(0.0);\n";
+        s += "  if (x < 0.0 || x >= w || y < 0.0 || y >= h) return float4(n_b(0.0));\n";
         break;
     }
     s += "  float4 c = float4(n_t" + n + ".eval(float2(x + 0.5, y + 0.5)));\n"
@@ -634,8 +637,10 @@ namespace {
 // compile times of 84 programs of 15 shapes (plans/android-host.md, "Stage 8
 // results"): in microseconds, a barrier n_b 139, a NaN test 261, a select 266,
 // floor / abs 80, a uniform read 408, a branch (`if`) 507, a sampler read
-// (eval) 10000, plus 8200 for the program. A function is a line at column 0
-// starting with its return type and a name, up to the next "}" at column 0.
+// (eval) 10000, plus 8200 for the program. (A negation, an abs and a
+// comparison result go through a barrier, so they weigh as one.) A function is a
+// line at column 0 starting with its return type and a name, up to the next
+// "}" at column 0.
 struct Weight { const char* token; size_t us; };
 const Weight k_weights[] = {
   { "n_b(", 139 }, { "n_nan(", 261 }, { " ? ", 266 }, { "floor(", 80 }, { "abs(", 80 },
@@ -761,45 +766,92 @@ std::string agsl_text(const Program& p) {
   s += "  " + reg(p.px) + " = n_div(" + SUB("(ix + 0.5)", C(0)) + ", " + C(4) + ");\n";
   s += "  " + reg(p.py) + " = n_div(" + SUB("(iy + 0.5)", C(1)) + ", " + C(4) + ");\n";
   static const char k_comp[] = "xyzw";
+  // What the GPU compiler can prove equal, it folds: x - x to 0, x / x to 1,
+  // x + (-x) to 0, atan(x, x) - wrong for NaN and infinities. Measured on the
+  // emulator, it gets equalities three ways: (1) by merging identical
+  // expressions (common-subexpression elimination; every emitted operation is
+  // pure, the barrier included), (2) by canonicalising negation and abs before
+  // merging ((-a) * (-b) became a * b, abs(-x) became abs(x), a + (-b) became
+  // a - b, x + (-0.5) became x - 0.5), (3) by simplifying min(a, a), a select
+  // with equal arms, floor of a floor. So:
+  //  - the result of every negation and every abs goes through the barrier,
+  //    so (2) has nothing to work on: every arithmetic, negation and abs
+  //    result the compiler sees is opaque, and only syntactically identical
+  //    expressions can compare equal;
+  //  - so does every comparison result: with its plain 1.0 / 0.0 arms the
+  //    compiler turned float(c) * x into c ? x : 0 (measured: 0 * inf came
+  //    out 0); the emitter's own literal zeros in helpers (a texel outside
+  //    the bitmap, exp2 below -126) are opaque zeros for the same reason;
+  //  - those are found here by value numbering (commutative + * == != in
+  //    canonical order; x + c and x - (-c) for a literal c as one value;
+  //    min / max of equal operands, a select with equal arms and floor of a
+  //    floor numbered as their operand), and wherever the two
+  //    operands of -, / or atan have the same number, the second is hidden
+  //    behind the barrier.
+  // Tested by the device smoke's probe rows and its generated expressions
+  // (tests/shader_gpu_smoke_android.cpp); another GPU compiler with another
+  // rewrite rule could still fold something this does not hide.
+  std::vector<size_t> vn(static_cast<size_t>(p.pixel_regs) + 1), tvn(vn.size());
+  std::vector<char> is_floor;  // per value number: a floor() result
+  std::map<size_t, uint32_t> literal;  // value number -> the literal's bits
+  std::map<std::vector<size_t>, size_t> keys;
+  for (size_t r = 0; r < vn.size(); ++r) {  // the inputs: all distinct
+    vn[r] = 1 + 2 * r;
+    tvn[r] = 2 + 2 * r;
+  }
+  size_t next_vn = 2 * vn.size() + 1;
+  is_floor.assign(next_vn, 0);
+  auto number = [&](const std::vector<size_t>& key) {
+    auto it = keys.find(key);
+    if (it != keys.end()) return it->second;
+    is_floor.push_back(0);
+    return keys[key] = next_vn++;
+  };
+  auto V = [&](uint16_t r) { return r < vn.size() ? vn[r] : 0; };
   for (const Ins& in : p.pixel_code) {
     const std::string d = reg(in.d), a = reg(in.a), b = reg(in.b), c = reg(in.c);
+    const size_t va = V(in.a), vb = V(in.b);
+    const bool same = va == vb;  // equal operands (the same number)
     std::string e;
     switch (in.op) {
       case OP_ADD:   e = ADD(a, b); break;
-      // Same register on both sides: the compiler folds x - x to 0 and x / x
-      // to 1 (wrong for NaN and infinities); the second operand goes through
-      // the barrier, so it cannot see they are equal.
-      case OP_SUB:   e = SUB(a, in.a == in.b ? B(b) : b); break;
+      case OP_SUB:   e = SUB(a, same ? B(b) : b); break;
       case OP_MUL:   e = MUL(a, b); break;
-      case OP_DIV:   e = "n_div(" + a + ", " + (in.a == in.b ? B(b) : b) + ")"; break;
-      case OP_NEG:   e = "-" + a; break;
+      case OP_DIV:   e = "n_div(" + a + ", " + (same ? B(b) : b) + ")"; break;
+      case OP_NEG:   e = B("-" + a); break;
       // Comparisons, min, max and select with NaN made explicit (spec §10):
       // the compiler assumes no NaN and may rewrite a comparison into its
       // complement (measured: x != x folded to false).
       case OP_MIN:   e = "(" + N2(a, b) + " ? " + a + " : (" + b + " < " + a + " ? " + b + " : " + a + "))"; break;
       case OP_MAX:   e = "(" + N2(a, b) + " ? " + a + " : (" + a + " < " + b + " ? " + b + " : " + a + "))"; break;
-      case OP_ABS:   e = "abs(" + a + ")"; break;
+      case OP_ABS:   e = B("abs(" + a + ")"); break;
       case OP_FLOOR: e = "floor(" + a + ")"; break;
       case OP_SQRT:  e = "n_sqrt(" + a + ")"; break;
       case OP_SIN:   e = "n_sin(" + a + ")"; break;
       case OP_COS:   e = "n_cos(" + a + ")"; break;
       case OP_EXP2:  e = "n_exp2(" + a + ")"; break;
       case OP_LOG2:  e = "n_log2(" + a + ")"; break;
-      case OP_ATAN2: e = "n_atan2(" + a + ", " + (in.a == in.b ? B(b) : b) + ")"; break;
-      case OP_LT:    e = "(" + N2(a, b) + " ? 0.0 : (" + a + " < " + b + " ? 1.0 : 0.0))"; break;
-      case OP_LE:    e = "(" + N2(a, b) + " ? 0.0 : (" + a + " <= " + b + " ? 1.0 : 0.0))"; break;
-      case OP_EQ:    e = "(" + N2(a, b) + " ? 0.0 : (" + a + " == " + b + " ? 1.0 : 0.0))"; break;
+      case OP_ATAN2: e = "n_atan2(" + a + ", " + (same ? B(b) : b) + ")"; break;
+      case OP_LT:    e = B("(" + N2(a, b) + " ? 0.0 : (" + a + " < " + b + " ? 1.0 : 0.0))"); break;
+      case OP_LE:    e = B("(" + N2(a, b) + " ? 0.0 : (" + a + " <= " + b + " ? 1.0 : 0.0))"); break;
+      case OP_EQ:    e = B("(" + N2(a, b) + " ? 0.0 : (" + a + " == " + b + " ? 1.0 : 0.0))"); break;
       // (The compiler lowers `!=` to !(==), so a NaN reaches != through OP_EQ;
       // OP_NE itself comes only from `^^` on booleans.)
-      case OP_NE:    e = "(" + N2(a, b) + " ? 1.0 : (" + a + " != " + b + " ? 1.0 : 0.0))"; break;
+      case OP_NE:    e = B("(" + N2(a, b) + " ? 1.0 : (" + a + " != " + b + " ? 1.0 : 0.0))"); break;
       case OP_SEL:   e = "((n_nan(" + a + ") || " + a + " != 0.0) ? " + b + " : " + c + ")"; break;
       case OP_LOAD: {
         const int sl = slot[in.a];
-        // A literal 0 or 1 lets the compiler fold x * 0 to 0, 0 * x and
-        // x + 0 to x and drop the sign of zero (measured: NaN * 0.0 came out
-        // 0, (-x) * 0.0 lost its sign): those literals are made opaque
-        // through the barrier (-0 as the negated opaque 0). Other literals
-        // give the compiler nothing to fold against NaN or infinity.
+        // A literal 0 lets the compiler fold x * 0 to 0, 0 * x and x + 0 to x
+        // and drop the sign of zero (measured: NaN * 0.0 came out 0, (-x) *
+        // 0.0 lost its sign): it is made opaque through the barrier (-0 as
+        // the negated opaque 0). A literal +-1 too: x * 1 and x * -1 are
+        // exact, but the compiler rewrites them to x and -x, which then
+        // match the (barriered) negation of x elsewhere - measured with the
+        // device smoke's generated expressions: (i * -1.0) / ((-i) * 1.0)
+        // and atan(i * -1.0, (-i) * 1.0) folded for an infinite i without
+        // this barrier, and every generated expression was exact with it.
+        // Other literals give the compiler nothing to fold against NaN or
+        // infinity.
         const float v = p.pixel_pool[in.a].value;
         if (sl >= 0) e = C(sl);
         else if (v == 0.0f) e = std::signbit(v) ? "-n_b(0.0)" : "n_b(0.0)";
@@ -810,6 +862,7 @@ std::string agsl_text(const Program& p) {
       case OP_TEXEL:
         s += "  u" + std::to_string(in.d) + " = n_texel" + std::to_string(texel_sampler(in.c)) + "(" + a + ", " +
              b + ");\n";
+        if (in.d < tvn.size()) tvn[in.d] = number({ OP_COUNT + 1u, va, vb, in.c });
         continue;
       case OP_CHANNEL:
         e = "u" + std::to_string(in.a) + "." + k_comp[channel_shift(in.c) / 8];
@@ -817,6 +870,65 @@ std::string agsl_text(const Program& p) {
       default: return std::string();
     }
     s += "  " + d + " = " + e + ";\n";
+    // The value the register holds now.
+    size_t v;
+    switch (in.op) {
+      case OP_MIN: case OP_MAX:  // min(a, a) is a
+        v = same ? va : number({ size_t(in.op), va, vb });
+        break;
+      case OP_FLOOR:  // floor(floor(x)) is floor(x)
+        if (va < is_floor.size() && is_floor[va]) v = va;
+        else {
+          v = number({ size_t(in.op), va });
+          is_floor[v] = 1;
+        }
+        break;
+      case OP_ADD: case OP_SUB: {
+        // x + c, c + x and x - (-c) for a literal c: the compiler turns one
+        // into the other (measured: x + (-0.5) and x - 0.5 merged).
+        auto lit = [&](size_t n, uint32_t& bits) {
+          auto it = literal.find(n);
+          if (it == literal.end()) return false;
+          bits = it->second;
+          return true;
+        };
+        uint32_t ca = 0, cb = 0;
+        const bool la = lit(va, ca), lb = lit(vb, cb);
+        if (lb && !la) {
+          if (in.op == OP_SUB) cb ^= 0x80000000u;
+          v = number({ size_t(OP_COUNT + 2u), va, size_t(cb) });
+        } else if (in.op == OP_ADD && la && !lb) {
+          v = number({ size_t(OP_COUNT + 2u), vb, size_t(ca) });
+        } else if (in.op == OP_ADD) {
+          v = number({ size_t(in.op), std::min(va, vb), std::max(va, vb) });
+        } else {
+          v = number({ size_t(in.op), va, vb });
+        }
+        break;
+      }
+      case OP_MUL: case OP_EQ: case OP_NE:  // commutative
+        v = number({ size_t(in.op), std::min(va, vb), std::max(va, vb) });
+        break;
+      case OP_SEL: {  // a select with equal arms is that arm
+        const size_t vc = V(in.c);
+        v = vb == vc ? vb : number({ size_t(in.op), va, vb, vc });
+        break;
+      }
+      case OP_LOAD: {
+        const int sl = slot[in.a];
+        float lit = p.pixel_pool[in.a].value;
+        uint32_t lb;
+        std::memcpy(&lb, &lit, sizeof lb);
+        v = number({ size_t(in.op), sl >= 0 ? 0u : 1u, sl >= 0 ? size_t(sl) : size_t(lb) });
+        if (sl < 0) literal[v] = lb;
+        break;
+      }
+      case OP_CHANNEL: v = number({ size_t(in.op), in.a < tvn.size() ? tvn[in.a] : 0, in.c }); break;
+      default:
+        v = op_arity(in.op) == 1 ? number({ size_t(in.op), va }) : number({ size_t(in.op), va, vb });
+        break;
+    }
+    if (in.d < vn.size()) vn[in.d] = v;
   }
   s += "  return n_pack(" + reg(p.out[0]) + ", " + reg(p.out[1]) + ", " + reg(p.out[2]) + ", " +
        reg(p.out[3]) + ", ix, iy);\n";

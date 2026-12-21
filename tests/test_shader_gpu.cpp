@@ -370,7 +370,7 @@ vec4 main(vec2 p) {
   REQUIRE(!a.empty());
   for (const char* f : { "uniform shader n_t0;", "uniform shader n_t1;", "uniform shader n_t2;",
                          "uniform float2 n_ts0;", "uniform float2 n_ts2;", "x = n_wrap(x, w);",
-                         "x = clamp(x, 0.0, w - 1.0);", "return float4(0.0);", ".eval(float2(x + 0.5, y + 0.5))",
+                         "x = clamp(x, 0.0, w - 1.0);", "return float4(n_b(0.0));", ".eval(float2(x + 0.5, y + 0.5))",
                          "floor(c.bgra * 255.0 + 0.5)", "= n_texel2(" })
     CHECK(has(a, f));
   CHECK(agsl_clean(a));
@@ -405,8 +405,9 @@ vec4 main(vec2 p) {
 
 TEST_CASE("shader gpu: AGSL gives the compiler nothing to fold against NaN or infinity")
 {
-  // Literal 0 and 1 go through the barrier (x * 0.0 must stay NaN for a NaN
-  // x, (-y) * 0.0 must keep the sign of zero); -0 is the negated opaque 0.
+  // Literal 0 and +-1 go through the barrier (x * 0.0 must stay NaN for a
+  // NaN x, (-y) * 0.0 must keep the sign of zero; x * -1.0 must not become
+  // the same expression as a negation of x); -0 is the negated opaque 0.
   // The same register on both sides of -, / and atan is hidden too (x - x
   // is NaN for an infinite x).
   auto p = build(R"(
@@ -437,6 +438,74 @@ vec4 main(vec2 p) {
   auto neg = build("vec4 main(vec2 p) { return vec4(p.x * -0.0, 0.5, 0.5, 1.0); }");
   REQUIRE(neg != nullptr);
   CHECK(has(nsl::emit_agsl(*neg), "-n_b(0.0)"));
+}
+
+TEST_CASE("shader gpu: AGSL makes negation and abs opaque and hides equal values")
+{
+  // The GPU compiler canonicalises negation and abs before it merges equal
+  // expressions ((-i) * (-y) became i * y, abs(-i) became abs(i)) and then
+  // folds x - x, x / x, atan(x, x) - wrong for an infinite x (the device
+  // smoke's P_* rows). So every negation and abs result is behind the barrier,
+  // and the emitter numbers values to find the operands that are still the
+  // same expression: commuted, x + c against x - (-c), min(x, x), a select
+  // with equal arms, floor(floor(x)).
+  auto p = build(R"(
+vec4 main(vec2 p) {
+  float x = floor(p.x) - 48.0, y = floor(p.y) - 7.0;
+  float i = 1.0 / x;
+  float a = (y * i) - (i * y);
+  float b = (i + 2.5) - (i - (-2.5));
+  float c = min(i, i) - i;
+  float d = floor(floor(i)) - floor(i);
+  return vec4(a + b, c + d, (-i) * (-y), abs(-i));
+})");
+  REQUIRE(p != nullptr);
+  const std::string a = nsl::emit_agsl(*p);
+  REQUIRE(!a.empty());
+  const std::string m = a.substr(a.find("half4 main("));
+  size_t hidden_sub = 0;
+  for (size_t k = m.find(" - n_b(r"); k != std::string::npos; k = m.find(" - n_b(r", k + 1)) ++hidden_sub;
+  CHECK(hidden_sub == 4);  // a, b, c, d
+  // Negation and abs: never bare.
+  CHECK(has(m, "n_b(-r"));
+  CHECK(has(m, "n_b(abs(r"));
+  for (size_t k = m.find(" = -r"); k != std::string::npos; k = m.find(" = -r", k + 1)) CHECK(false);
+  for (size_t k = m.find(" = abs("); k != std::string::npos; k = m.find(" = abs(", k + 1)) CHECK(false);
+  // Different values stay plain: no barrier on the second operand.
+  auto q = build("vec4 main(vec2 p) { float i = 1.0 / (p.x - 3.0); return vec4(i - p.y, (i + 2.5) - (i + 3.5), 0.5, 1.0); }");
+  REQUIRE(q != nullptr);
+  const std::string qa = nsl::emit_agsl(*q);
+  CHECK_FALSE(has(qa.substr(qa.find("half4 main(")), " - n_b(r"));
+  // The HLSL form is not touched.
+  CHECK_FALSE(has(nsl::emit_hlsl(*p), "n_b("));
+  // A comparison used as a number is opaque too: its 0 / 1 arms would let the
+  // compiler turn mask * x into a select, folding 0 * inf to 0.
+  auto c = build("vec4 main(vec2 p) { float i = 1.0 / (floor(p.x) - 48.0); return vec4(float(p.y > 20.0) * i, 0.5, 0.5, 1.0); }");
+  REQUIRE(c != nullptr);
+  const std::string ca = nsl::emit_agsl(*c);
+  const std::string cm = ca.substr(ca.find("half4 main("));
+  CHECK(has(cm, "= n_b(((n_nan("));
+  // The emitter's own literal zeros in helpers are opaque as well.
+  CHECK(has(ca, "? n_b(0.0) : r;") || !has(ca, "n_exp2("));
+}
+
+TEST_CASE("shader gpu: a negation weighs in agsl_cost")
+{
+  // 198 lines of negations once compiled in about 277 ms on the emulator
+  // while predicted under the limit; each negation is a barrier now, and
+  // the shape is predicted over it.
+  std::string src = "vec4 main(vec2 p) {\n  float v = p.x * 0.01, w = p.y * 0.013 + 1.5;\n";
+  for (int i = 0; i < 198; ++i) {
+    char b[120];
+    std::snprintf(b, sizeof b, "  v = -(v * %.3f); w = -(w - v); v = -v - w;\n", 1.0 + 0.01 * i);
+    src += b;
+  }
+  src += "  return vec4(fract(v), fract(w), 0.5, 1.0);\n}\n";
+  auto p = build(src.c_str());
+  REQUIRE(p != nullptr);
+  CHECK(nsl::agsl_cost(*p) > nsl::k_agsl_max_cost);
+  CHECK(nsl::emit_agsl(*p).empty());
+  CHECK(!nsl::agsl_text(*p).empty());
 }
 
 TEST_CASE("shader gpu: the compile-cost and constant limits keep large programs on the CPU")
@@ -491,7 +560,9 @@ TEST_CASE("shader gpu: the AGSL text is pinned")
   // output changes on purpose, and run neui_shader_gpu_smoke_android.
   auto a = build(k_ring_glow);
   REQUIRE(a != nullptr);
-  CHECK_EQ(crc32(nsl::emit_agsl(*a)), 0x1a54b435u);
+  // Changed when negation, abs and comparison results went behind the barrier
+  // and the value numbering began hiding equal operands.
+  CHECK_EQ(crc32(nsl::emit_agsl(*a)), 0x31fed24eu);
 }
 
 // ---- The constants -------------------------------------------------------------

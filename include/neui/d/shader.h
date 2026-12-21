@@ -50,8 +50,9 @@
 //
 // On the CPU the pixels are the same on every platform and compiler, bit for
 // bit: neui runs shaders with its own deterministic math. Where the renderer
-// can run them on the GPU (Direct2D), the live paths do so by default, within
-// a small tolerance of the CPU result; see set_gpu.
+// can run them on the GPU (Direct2D on Windows; HWUI on Android 13+), the live
+// paths do so by default - within a small tolerance of the CPU result on
+// Direct2D, bit-exact as measured on the Android emulator; see set_gpu.
 
 #ifdef __cplusplus
 extern "C" {
@@ -216,11 +217,16 @@ extern "C" {
 
     // -------- GPU (vtable-appended) -------------------------------------------
 
-    // Where the renderer has a GPU path (Direct2D on Windows), the compound
-    // SHADER layer and draw() run shaders on the GPU, within 2/255 of the CPU
+    // Where the renderer has a GPU path, the compound SHADER layer and draw()
+    // run shaders on the GPU. Direct2D on Windows: within 2/255 of the CPU
     // result per channel on 99.9% of pixels and 8/255 on all, except where
     // the shader jumps (a step, a comparison): there a rounding difference
-    // can put a pixel on the other side of the edge. Off (false)
+    // can put a pixel on the other side of the edge. HWUI on Android 13+
+    // (AGSL): bit-exact with the CPU on the emulator for every shader tested,
+    // NaN and infinity included, except values through the denormal range
+    // and division / square root beyond [1e-20, 1e30]; untested on device
+    // GPUs; a program over the compile-cost limit, or using neui_hash /
+    // neui_noise, stays on the CPU (docs/shader-language.md). Off (false)
     // makes this session run every shader on the CPU, with the same pixels
     // on every platform; "#pragma neui cpu_only" does it per shader. On by
     // default. The bakes always run on the CPU.
