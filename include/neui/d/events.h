@@ -34,6 +34,7 @@ extern "C" {
 #define DEF_TAB_EVENT(x)    (((x)<<16) | 0x0008)
 #define DEF_IOS_EVENT(x)    (((x)<<16) | 0x000B)
 #define DEF_WEB_EVENT(x)    (((x)<<16) | 0x000C)
+#define DEF_ANDROID_EVENT(x) (((x)<<16) | 0x000D)
 
   typedef enum neui_event_type
   {
@@ -101,6 +102,8 @@ extern "C" {
 
     NEUI_EVENT_WEB_MESSAGE              = DEF_WEB_EVENT(1),  // web only: the page sent the app a message (see neui_event_web_t, d/web.h)
     NEUI_EVENT_WEB_PAGE                 = DEF_WEB_EVENT(2),  // web only: the page was hidden / shown / is being left
+
+    NEUI_EVENT_ANDROID_ENVIRONMENT_CHANGED = DEF_ANDROID_EVENT(1),  // Android only: keyboard / orientation / a document write-back (see neui_event_android_env_t, d/android.h)
 
     NEUI_EVENT_CUSTOM                   = 0x1ffff,
   } neui_event_type_t;
@@ -499,6 +502,17 @@ extern "C" {
     uint32_t      changed;    // NEUI_IOS_ENV_* bitmask
   } neui_event_ios_env_t;
 
+  // Android environment change (NEUI_EVENT_ANDROID_ENVIRONMENT_CHANGED). Fired
+  // by the crossplatform host on Android only, to every frame of every
+  // session, when something NEUI_API_ANDROID reports has moved: the soft
+  // keyboard's inset, the display's orientation, or a document write-back
+  // finished. `changed` is an OR of NEUI_ANDROID_ENV_* (d/android.h).
+  typedef struct neui_event_android_env
+  {
+    neui_widget_t widget;     // the frame
+    uint32_t      changed;    // NEUI_ANDROID_ENV_* bitmask
+  } neui_event_android_env_t;
+
   // Web page interop (NEUI_EVENT_WEB_MESSAGE / NEUI_EVENT_WEB_PAGE, d/web.h).
   // Fired by the crossplatform host on the web only, to every live session;
   // `widget` is that session's oldest frame (widget_none if it has none).
@@ -626,6 +640,7 @@ extern "C" {
       neui_event_popup_t              popup;
       neui_event_ios_env_t            ios_env;
       neui_event_web_t                web;
+      neui_event_android_env_t        android_env;
     } data;
 
     // more event data can be added here

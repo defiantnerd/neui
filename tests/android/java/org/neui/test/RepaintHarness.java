@@ -370,7 +370,10 @@ public final class RepaintHarness extends Instrumentation {
   // though each partial frame matched the full repaint that followed it.
   private void freshTree(String what) throws Exception {
     Object target = mainTarget();
-    if (prevFull == null) return;
+    if (prevFull == null) {
+      check(false, "fresh tree " + what + ": no full repaint to compare with");
+      return;
+    }
     Bitmap before = prevFull;
     String surf = "main " + before.getWidth() + "x" + before.getHeight();
     long f0 = stat(target, "statFull");

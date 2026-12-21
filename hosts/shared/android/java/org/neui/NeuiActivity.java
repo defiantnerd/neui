@@ -110,6 +110,8 @@ public class NeuiActivity extends Activity {
     NeuiBridge.activity = this;
     registerBack();
     watchAnimatorScale();
+    watchDisplay();
+    applyWindowState();   // keep-screen-on, orientation, bars, as NEUI_API_ANDROID left them
 
     if (NeuiBridge.mainReturned) {
       // main() is already over (the app quit, or is quitting, by itself):
@@ -121,6 +123,10 @@ public class NeuiActivity extends Activity {
       // The dialogs and message boxes the session has open (an earlier
       // instance showed them) are made again on this one.
       NeuiDialogs.attachAll(this);
+      // A document picker the neui thread asked for while no instance was
+      // up starts here (one started on an earlier instance answers there,
+      // or on this one when it is that instance recreated).
+      NeuiFiles.attach(this);
       // The process outlived an earlier instance. The neui thread is up and
       // its frame (if any) draws into the surface this view now provides -
       // or, while the session is ending, NeuiBridge.onMainReturned restarts
@@ -143,6 +149,9 @@ public class NeuiActivity extends Activity {
     if (extra != null) for (String s : extra) args.add(s);
     NeuiBridge.started = true;
     NeuiBridge.nativeStart(args.toArray(new String[0]), getApplicationContext().getAssets());
+    // The records posted before the start were dropped: the display again.
+    lastRotation = -1;
+    postRotation();
   }
 
   // ---- Window: edge to edge ------------------------------------------------------
@@ -184,6 +193,87 @@ public class NeuiActivity extends Activity {
       int light = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
       d.setSystemUiVisibility(night ? (f & ~light) : (f | light));
     }
+  }
+
+  // ---- NEUI_API_ANDROID: window state ------------------------------------------------
+
+  /**
+   * Applies what NEUI_API_ANDROID set (NeuiBridge.keepScreenOn,
+   * requestedOrientation, barsHidden) to this instance's window. UI thread;
+   * on every instance when a value changes, and on a new one in onCreate.
+   */
+  @SuppressWarnings("deprecation")
+  void applyWindowState() {
+    if (isDestroyed()) return;
+    Window w = getWindow();
+    if (NeuiBridge.keepScreenOn) w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    else w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    final int o = NeuiBridge.requestedOrientation;
+    if (getRequestedOrientation() != o) setRequestedOrientation(o);
+    final boolean hide = NeuiBridge.barsHidden;
+    if (Build.VERSION.SDK_INT >= 30) {
+      WindowInsetsController c = w.getInsetsController();
+      if (c == null) return;
+      if (hide) {
+        c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        c.hide(WindowInsets.Type.systemBars());
+      } else {
+        c.show(WindowInsets.Type.systemBars());
+      }
+    } else {
+      View d = w.getDecorView();
+      final int imm = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                      | View.SYSTEM_UI_FLAG_FULLSCREEN;
+      int f = d.getSystemUiVisibility();
+      d.setSystemUiVisibility(hide ? (f | imm) : (f & ~imm));
+    }
+  }
+
+  // The display's rotation (EV_ROTATION): NEUI_API_ANDROID::orientation, and
+  // NEUI_ANDROID_ENV_ORIENTATION also for a turn by 180 degrees, which changes
+  // no size and no configuration. A DisplayListener, registered once per
+  // process: it is called only when the display changes.
+  private static android.hardware.display.DisplayManager.DisplayListener displayListener;
+  private static int lastRotation = -1, lastW, lastH;
+
+  private void watchDisplay() {
+    if (displayListener == null) {
+      android.hardware.display.DisplayManager dm = getApplicationContext().getSystemService(
+          android.hardware.display.DisplayManager.class);
+      if (dm != null) {
+        displayListener = new android.hardware.display.DisplayManager.DisplayListener() {
+          @Override public void onDisplayAdded(int id) {}
+          @Override public void onDisplayRemoved(int id) {}
+          @Override public void onDisplayChanged(int id) {
+            if (id == android.view.Display.DEFAULT_DISPLAY) postRotation();
+          }
+        };
+        dm.registerDisplayListener(displayListener, NeuiBridge.ui);
+      }
+    }
+    postRotation();
+  }
+
+  @SuppressWarnings("deprecation")
+  static void postRotation() {
+    NeuiActivity a = NeuiBridge.activity;
+    if (a == null) return;
+    android.view.Display d = Build.VERSION.SDK_INT >= 30 ? a.getDisplay() : a.getWindowManager().getDefaultDisplay();
+    if (d == null) return;
+    final int rot = d.getRotation();
+    // The mode's size is the natural (rotation 0) one.
+    android.view.Display.Mode m = d.getMode();
+    final int pw = m.getPhysicalWidth(), ph = m.getPhysicalHeight();
+    final int w = rot % 2 == 0 ? pw : ph, h = rot % 2 == 0 ? ph : pw;
+    if (rot == lastRotation && w == lastW && h == lastH) return;
+    lastRotation = rot; lastW = w; lastH = h;
+    NeuiBridge.post(NeuiBridge.EV_ROTATION, 0, rot, w, h, 0);
+  }
+
+  @SuppressWarnings("deprecation")
+  @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+    if (NeuiFiles.onResult(requestCode, resultCode, data)) return;
+    super.onActivityResult(requestCode, resultCode, data);
   }
 
   // The status bar, the navigation bar and the cutout, per edge (the larger
@@ -500,6 +590,9 @@ public class NeuiActivity extends Activity {
     // This instance's dialog and message-box windows go with it (silently: a
     // window going is no close request); the next instance shows them again.
     NeuiDialogs.detachAll(this);
+    // A document picker this instance started: its result comes to the next
+    // instance, unless this one finishes for good - then it is "cancelled".
+    NeuiFiles.detach(this);
     // finish() (by the app or the system; Back is a close request with a veto
     // while a frame is up, see onBack), and no other instance left to show the
     // frames: the session ends, the frames close without a veto. A recreation or the system reclaiming a stopped

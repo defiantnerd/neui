@@ -522,6 +522,11 @@ neui_add_example(neui_dnd_example SOURCES examples/dnd_example.cpp)
 # the same window, plus into external apps).
 neui_add_example(neui_dnd_source_example SOURCES examples/dnd_source_example.cpp)
 
+# NEUI_API_ANDROID, the file dialogs and drag and drop between panes (and in
+# from another app) - the Android Stage 7 example (plans/android-host.md).
+# Builds everywhere: the Android interface is feature-detected.
+neui_add_example(neui_android_example SOURCES examples/android_example.cpp)
+
 # Render-to-surface example. Renders a procedural bar chart into an
 # off-screen SURFACE asset and displays it via a CUSTOMDRAW widget that
 # calls painter->draw_asset, exercising create_surface + paint_surface

@@ -32,9 +32,10 @@ extern "C" {
 // ui_scale. NEUI_IOS_CHECKBOX_STYLE (d/attrs.h) stays a session key: it is a
 // creation-time rendering choice, not a live setting.
 //
-// ANDROID: entries below are marked "Android: <counterpart>" for a future
-// hosts/android - annotation only, nothing Android exists yet. "Android: none"
-// means an iOS peculiarity that should NOT be promoted to a portable API.
+// ANDROID: entries below are marked "Android: <counterpart>" - annotation
+// only; Android's own extension interface is NEUI_API_ANDROID (d/android.h),
+// which offers a subset. "Android: none" means an iOS peculiarity that should
+// NOT be promoted to a portable API.
 //
 // Threading: main thread only, like the rest of neui. UIKit requires it.
 #define NEUI_API_IOS "com.defiantnerd.neui.extension.ios/0"

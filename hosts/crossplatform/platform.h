@@ -780,6 +780,19 @@ namespace xpl_host
   bool platform_web_apple();
 #endif
 
+#if defined(NEUI_PLATFORM_ANDROID)
+  // -------------------------------------------------------------------------
+  // NEUI_API_ANDROID (include/neui/d/android.h). Implemented in
+  // platform_android.cpp over hosts/shared/android/android_api.h.
+
+  // The vtable, as an opaque pointer for get_interface to return.
+  void* platform_android_api();
+
+  // Drop a session's keep-screen-on holds and lift the orientation / system
+  // bar requests it made. Called from ~Session.
+  void platform_android_session_shutdown(uint32_t session_id);
+#endif
+
 #if defined(NEUI_PLATFORM_IOS)
   // -------------------------------------------------------------------------
   // NEUI_API_IOS seams (include/neui/d/ios.h). Implemented in platform_ios.mm.

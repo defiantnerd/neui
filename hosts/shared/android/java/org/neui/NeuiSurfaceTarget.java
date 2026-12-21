@@ -357,7 +357,7 @@ public final class NeuiSurfaceTarget {
         base.endRecording();
       }
     } catch (RuntimeException e) {
-      Log.w(TAG, "recording a frame failed: " + e);
+      Log.w(TAG, "recording a frame failed", e);
       ok = false;
     }
     long t1 = System.nanoTime();
@@ -493,7 +493,7 @@ public final class NeuiSurfaceTarget {
         node.endRecording();
       }
     } catch (RuntimeException e) {
-      Log.w(TAG, "recording a partial frame failed: " + e);
+      Log.w(TAG, "recording a partial frame failed", e);
       ok = false;
     }
     long t1 = System.nanoTime();

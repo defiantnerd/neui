@@ -36,6 +36,9 @@ namespace xpl_host
   void android_post_input(int type, int frame, const int32_t i[6], int64_t t,
                           float a, float b, float c, float d);
   void android_main_returned(int code);
+  void android_post_text(int type, int frame, int a, std::string&& text);
+  void android_post_dnd(int frame, int kind, float x, float y, int drop_id, std::string&& mimes,
+                        std::string&& text, std::string&& html, std::string&& uris);
   void android_post_ime(int frame, uint32_t widget, uint32_t epoch, int kind, std::string&& text,
                         const int32_t offs[4], int rel, std::string&& rel_text, int rel_before,
                         int rel_after);
@@ -185,6 +188,25 @@ namespace
                                std::move(utf8), offs, rel, std::move(rel8), rel_before, rel_after);
   }
 
+  // UI thread: a record with a text payload (EV_DOC: the picked documents' URIs).
+  void JNICALL native_post_text(JNIEnv* env, jclass, jint type, jint frame, jint a, jstring text)
+  {
+    std::vector<uint16_t> u;
+    std::string t = text ? utf8_of(env, text, u, nullptr, 0) : std::string();
+    xpl_host::android_post_text(type, frame, a, std::move(t));
+  }
+
+  // UI thread, from NeuiDnd: a drag event of another app's drag.
+  void JNICALL native_post_dnd(JNIEnv* env, jclass, jint frame, jint kind, jfloat x, jfloat y,
+                               jint drop_id, jstring mimes, jstring text, jstring html, jstring uris)
+  {
+    std::vector<uint16_t> u;
+    auto conv = [&](jstring s) { return s ? utf8_of(env, s, u, nullptr, 0) : std::string(); };
+    std::string m = conv(mimes), t = conv(text), h = conv(html), l = conv(uris);
+    xpl_host::android_post_dnd(frame, kind, x, y, drop_id, std::move(m), std::move(t), std::move(h),
+                               std::move(l));
+  }
+
   // UI thread, inside Activity.dispatchKeyEvent: a pure function, no neui state.
   jboolean JNICALL native_key_wanted(JNIEnv*, jclass, jint meta, jint keycode, jint unicode)
   {
@@ -224,6 +246,9 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*)
     { "nativeDialogSize", "(IIFII)[I",          reinterpret_cast<void*>(native_dialog_size) },
     { "nativePostIme",   "(IIIILjava/lang/String;IIIIILjava/lang/String;II)V",
                          reinterpret_cast<void*>(native_post_ime) },
+    { "nativePostText",  "(IIILjava/lang/String;)V", reinterpret_cast<void*>(native_post_text) },
+    { "nativePostDnd",   "(IIFFILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                         reinterpret_cast<void*>(native_post_dnd) },
   };
   if (env->RegisterNatives(bridge, methods, sizeof methods / sizeof methods[0]) != JNI_OK)
     return JNI_ERR;

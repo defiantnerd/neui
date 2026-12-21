@@ -209,6 +209,10 @@ namespace xpl_host
     // Web page interop (d/web.h); NULL on every other build.
     if (!strcmp(iface, NEUI_API_WEB))       return platform_web_api();
 #endif
+#if defined(NEUI_PLATFORM_ANDROID)
+    // Android specialities (d/android.h); NULL on every other build.
+    if (!strcmp(iface, NEUI_API_ANDROID))   return platform_android_api();
+#endif
     return nullptr;
   }
 
@@ -360,6 +364,11 @@ namespace xpl_host
     // Drops this session's idle-timer hold and restores any brightness it
     // changed - the promises d/ios.h makes about both are kept here.
     platform_ios_session_shutdown(_session_id);
+#endif
+#if defined(NEUI_PLATFORM_ANDROID)
+    // Drops this session's keep-screen-on hold and the orientation / bar
+    // requests it made - the promises d/android.h makes.
+    platform_android_session_shutdown(_session_id);
 #endif
   }
 

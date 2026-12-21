@@ -84,8 +84,14 @@
 // org.neui.NeuiSurfaceTarget). A frame that is not presented is repainted in
 // full.
 //
-// Not yet: file dialogs and drag and drop (Stage 7); each stub below names
-// its stage.
+// Stage 7: NEUI_API_ANDROID (hosts/shared/android/android_api.h over the seams
+// at the end of the anonymous namespace below), the file dialogs as the
+// system's document picker - blocking in the nested loop like a message box,
+// the documents copied to and from the app's cache (platform_file_dialog,
+// org.neui.NeuiFiles) - and drag and drop: drops from other apps through
+// Android's drag events (org.neui.NeuiDnd, EV_DND), and begin_drag as an
+// in-app drag that takes over the pointer stream it was started from
+// (platform_dnd_begin_drag, g_drag).
 
 #include "host.h"
 #include "platform.h"
@@ -99,15 +105,21 @@
 #include <android/log.h>
 #include <android/looper.h>
 #include <fcntl.h>
+#include <ftw.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <string>
@@ -121,6 +133,8 @@
 #include "../shared/metrics.h"
 #include "../shared/resource_provider.h"
 #include "../shared/touch_gesture.h"
+#include "../shared/dnd_dispatch.h"
+#include "../shared/android/android_api.h"
 #include "../shared/android/clipboard_android.h"
 #include "../shared/android/dialog_android.h"
 #include "../shared/android/ime_android.h"
@@ -176,6 +190,28 @@ namespace
   jmethodID m_clip_get = nullptr;       // getClip()[Ljava/lang/String;
   jmethodID m_clip_has = nullptr;       // hasText()Z
 
+  // Stage 7: org.neui.NeuiFiles (document picker, document copies),
+  // org.neui.NeuiDnd (drops, the in-app drag's preview) and the window state
+  // NEUI_API_ANDROID sets (NeuiBridge).
+  jclass    g_files = nullptr;
+  jmethodID m_files_request = nullptr;  // request(IZ[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLjava/lang/String;)Z
+  jmethodID m_files_cancel  = nullptr;  // cancel(I)V
+  jmethodID m_files_cache   = nullptr;  // cacheDir()Ljava/lang/String;
+  jmethodID m_files_name    = nullptr;  // displayName(Ljava/lang/String;)Ljava/lang/String;
+  jmethodID m_files_type    = nullptr;  // typeOf(Ljava/lang/String;)Ljava/lang/String;
+  jmethodID m_files_from    = nullptr;  // copyFromDocument(Ljava/lang/String;Ljava/lang/String;)J
+  jmethodID m_files_to      = nullptr;  // copyToDocument(Ljava/lang/String;Ljava/lang/String;)Z
+  jclass    g_dnd = nullptr;
+  jmethodID m_dnd_target    = nullptr;  // setTarget(IZ)V
+  jmethodID m_dnd_verdict   = nullptr;  // verdict(II)V
+  jmethodID m_dnd_release   = nullptr;  // release(I)V
+  jmethodID m_dnd_show      = nullptr;  // showPreview(I[BIIIIFF)V
+  jmethodID m_dnd_hide      = nullptr;  // hidePreview()V
+  jmethodID m_keep_on       = nullptr;  // NeuiBridge.setKeepScreenOn(Z)V
+  jmethodID m_orientation   = nullptr;  // NeuiBridge.setRequestedOrientation(I)V
+  jmethodID m_bars          = nullptr;  // NeuiBridge.setBarsHidden(Z)V
+  jmethodID m_sdk           = nullptr;  // NeuiBridge.sdkInt()I
+
   // The APK's assets (NeuiActivity hands its AssetManager to nativeStart; the
   // global ref keeps the Java object - and so the native one - alive).
   jobject        g_asset_ref = nullptr;
@@ -204,8 +240,8 @@ namespace
   enum : int {
     EV_SURFACE = 1, EV_SURFACE_LOST = 2, EV_PAUSE = 3, EV_RESUME = 4, EV_DESTROY = 5,
     EV_FOCUS = 6, EV_CONFIG = 7, EV_INSETS = 8, EV_BACK = 9, EV_STOP = 10, EV_START = 11,
-    EV_MSGBOX = 12, EV_IME_INSET = 13,
-    EV_TOUCH = 20, EV_MOUSE = 21, EV_HOVER = 22, EV_SCROLL = 23, EV_KEY = 24,
+    EV_MSGBOX = 12, EV_IME_INSET = 13, EV_DOC = 14, EV_ROTATION = 15,
+    EV_TOUCH = 20, EV_MOUSE = 21, EV_HOVER = 22, EV_SCROLL = 23, EV_KEY = 24, EV_DND = 25,
     EV_IME_EDIT = 30,
   };
   // EV_IME_EDIT kinds (NeuiInputConnection.EDIT_*).
@@ -218,6 +254,10 @@ namespace
   // a command's NEUI_CMD_* in i3; i7 what the edit meant relative to the
   // caret (ImeRelKind), i8 / i9 the code points it deleted before / after
   // it, `text2` the text it typed.
+  // EV_DOC: frame = the picker's token, a = its outcome, `text` the URIs.
+  // EV_DND (NeuiDnd): i0 kind, i1 the drop's permission id, a / b view px;
+  // `text` the drag's MIME types, `text2` / `text3` / `text4` a drop's text,
+  // HTML and URIs (one per line).
   struct Record
   {
     int     type  = 0;
@@ -225,7 +265,7 @@ namespace
     float   a = 0, b = 0, c = 0, d = 0;
     int32_t i[10] = {};
     int64_t t     = 0;
-    std::string text, text2;
+    std::string text, text2, text3, text4;
   };
 
   // Immortal (leaked), as platform_linux.cpp's g_windows: System.exit runs
@@ -362,6 +402,9 @@ namespace
     bool      ime_seen_valid  = false;
     bool      ime_caret_dirty = true;  // measure the caret again (a change, a paint)
     int       ime_b        = 0;        // the soft keyboard's height, dp (APPWINDOW only)
+
+    // ---- Drag and drop (Stage 7)
+    bool      drop_target  = false;    // platform_dnd_register_window: NeuiDnd answers drags for it
   };
 
   // Immortal, as the queue above.
@@ -415,6 +458,72 @@ namespace
     return *m;
   }
   int      g_next_box_token  = 1;
+
+  // ---- Stage 7 state ------------------------------------------------------------
+
+  // The display (EV_ROTATION): Display.getRotation(), its size in px at that
+  // rotation; -1 = not known yet.
+  int      g_rotation = -1, g_disp_w = 0, g_disp_h = 0;
+
+  // Document pickers waiting for their EV_DOC record, by token. Each entry
+  // lives on the stack of the platform_file_dialog call that waits for it.
+  struct PendingDoc { bool waiting = true; int outcome = 0; std::string uris; };
+  std::unordered_map<int, PendingDoc*>& pending_docs()
+  {
+    static auto* m = new std::unordered_map<int, PendingDoc*>();
+    return *m;
+  }
+  int      g_next_doc_token = 1;
+  uint32_t g_doc_seq  = 0;          // <cache>/neui-docs/<n>
+  uint32_t g_drop_seq = 0;          // <cache>/neui-drop/<n>
+  std::string& cache_dir_cached() { static auto* s = new std::string(); return *s; }
+  std::string& last_drop_dir()    { static auto* s = new std::string(); return *s; }
+
+  // inotify over the directories of file-dialog paths: a file closed after a
+  // write, or renamed onto a linked path, is copied to its document
+  // (android_api.h). Watch descriptor -> directory.
+  int g_inotify = -1;
+  constexpr int IDENT_INOTIFY = 2;
+  std::unordered_map<int, std::string>& watched_dirs()
+  {
+    static auto* m = new std::unordered_map<int, std::string>();
+    return *m;
+  }
+
+  // Drag and drop. g_dnd_over = the frame a drag (from another app or in-app)
+  // is over, the one that hears LEAVE; 0 = none.
+  int g_dnd_over = 0;
+  // A drag from another app, from its ENTER: the formats it offers (neui's).
+  struct ExtDrag
+  {
+    int frame = 0;
+    std::vector<std::string> mimes;
+  };
+  ExtDrag& ext_drag() { static auto* d = new ExtDrag(); return *d; }
+
+  // The in-app drag (platform_dnd_begin_drag) in progress: it owns the
+  // pointer stream of `frame` it was started from.
+  struct AppDrag
+  {
+    int       frame    = 0;
+    neui_detail::DataItem* item = nullptr;
+    uint32_t  allowed  = 0;
+    std::vector<std::string> mimes;
+    std::vector<const char*> fmts;
+    uint32_t  accepted = 0;     // the current target's answer
+    uint32_t  result   = 0;
+    bool      running  = true;
+    bool      mouse    = false; // held by a mouse button, not a contact
+    uint32_t  buttons  = 0;     // the mouse buttons as last seen
+    uint32_t  meta     = 0;     // the newest sample's meta state
+    bool      in_dispatch = false;            // an ENTER / MOVE of it is being dispatched
+    bool      cancelled_in_dispatch = false;  // a nested loop began inside that dispatch
+    bool      released = false;               // drag_release_stream ran
+  };
+  AppDrag* g_drag = nullptr;
+  // Escape cancelled an in-app drag: its release is the drag's too, so no
+  // widget hears a KEYUP whose KEYDOWN it never got.
+  bool g_swallow_esc_up = false;
 
   ALooper* g_looper       = nullptr;
   bool     g_vsync_posted = false;   // a frame callback is pending
@@ -573,7 +682,13 @@ namespace
           __android_log_print(ANDROID_LOG_WARN, k_tag, "frame %d: a frame was dropped", f->id);
           f->warned_drop = true;
         }
-        if (++f->dropped_in_a_row < k_max_dropped) f->needs_paint = true;
+        if (++f->dropped_in_a_row < k_max_dropped) {
+          f->needs_paint = true;
+        } else if (f->dropped_in_a_row == k_max_dropped) {
+          __android_log_print(ANDROID_LOG_WARN, k_tag,
+                              "frame %d: %d frames in a row failed; waiting for a change",
+                              f->id, k_max_dropped);
+        }
         break;
     }
   }
@@ -938,6 +1053,19 @@ namespace
     }
     if (wd) wd->native_handle = nullptr;
     release_target(f);
+    // Drag and drop: no LEAVE for a frame that goes (as on the web), an
+    // in-app drag started in it ends.
+    if (f->drop_target && g_dnd) {
+      if (JNIEnv* e = env()) {
+        e->CallStaticVoidMethod(g_dnd, m_dnd_target, static_cast<jint>(f->id), JNI_FALSE);
+        jni_failed(e);
+      }
+    }
+    if (g_dnd_over == f->id) g_dnd_over = 0;
+    // Only the id: a DnD dispatch further out may still be reading the
+    // formats this drag holds (the frame can close from its own handler).
+    if (ext_drag().frame == f->id) ext_drag().frame = 0;
+    if (g_drag && g_drag->frame == f->id) g_drag->running = false;
     const bool was_app = f->counted;
     if (f->is_dialog) {
       auto& order = dialog_order();
@@ -2431,18 +2559,24 @@ namespace
   // reported - not subtracted - as the bottom of safe_area_insets (the
   // larger of it and the navigation bar), with METRICS_CHANGED. A DIALOG
   // reports none: its window is the window manager's to place.
+  void broadcast_android_env(uint32_t changed);
+
   void apply_ime_inset()
   {
     std::vector<int> ids;
     for (auto& kv : frames()) ids.push_back(kv.first);
+    bool changed = false;
     for (int id : ids) {
       AndroidFrame* f = find_frame(id);
       if (!f || f->is_dialog || !f->target) continue;
       const int b = neui_detail::android_px_to_dp_cover(g_ime_px, f->density);
       if (b == f->ime_b) continue;
       f->ime_b = b;
+      changed = true;
       dispatch_metrics_changed(f);   // client code
     }
+    // NEUI_API_ANDROID::keyboard_inset moved (client code).
+    if (changed) broadcast_android_env(NEUI_ANDROID_ENV_KEYBOARD);
   }
 
   // ---- Back ---------------------------------------------------------------------------
@@ -2532,6 +2666,500 @@ namespace
     }
   }
 
+  // ---- Stage 7: JNI strings ---------------------------------------------------------
+
+  // A Java string as UTF-8 (through UTF-16, so a character outside the BMP is
+  // right - GetStringUTFChars would give modified UTF-8).
+  std::string utf8_from(JNIEnv* e, jstring js)
+  {
+    std::string out;
+    if (!js) return out;
+    const jsize n = e->GetStringLength(js);
+    std::vector<uint16_t> u(static_cast<size_t>(n));
+    if (n > 0) e->GetStringRegion(js, 0, n, reinterpret_cast<jchar*>(u.data()));
+    neui_detail::ime_utf16_to_utf8(u.data(), static_cast<int>(n), out, nullptr, 0);
+    return out;
+  }
+
+  // A static String method of `cls` with one String argument, as UTF-8.
+  std::string call_string(jclass cls, jmethodID m, const std::string& arg)
+  {
+    JNIEnv* e = env();
+    if (!e || !cls || !m) return std::string();
+    jstring ja = neui_hwui_backend::new_jstring(e, arg.c_str());
+    if (jni_failed(e)) return std::string();
+    auto js = static_cast<jstring>(e->CallStaticObjectMethod(cls, m, ja));
+    std::string out;
+    if (!jni_failed(e) && js) out = utf8_from(e, js);
+    if (js) e->DeleteLocalRef(js);
+    if (ja) e->DeleteLocalRef(ja);
+    return out;
+  }
+
+  // ---- Stage 7: NEUI_API_ANDROID environment events --------------------------------
+
+  // NEUI_EVENT_ANDROID_ENVIRONMENT_CHANGED to every frame of every session.
+  // Client code: frames are taken by id, one at a time.
+  void broadcast_android_env(uint32_t changed)
+  {
+    if (!changed) return;
+    std::vector<int> ids;
+    for (auto& kv : frames()) ids.push_back(kv.first);
+    for (int id : ids) {
+      AndroidFrame* f = find_frame(id);
+      Session* s = f ? f->session : nullptr;
+      auto* wd = s ? s->get_widget(f->widget_index) : nullptr;
+      if (!wd) continue;
+      neui_event_t ev = {};
+      ev.type                     = NEUI_EVENT_ANDROID_ENVIRONMENT_CHANGED;
+      ev.data.android_env.widget  = { wd->widget_id };
+      ev.data.android_env.changed = changed;
+      s->dispatch_event(&ev);
+    }
+  }
+
+  neui_android_orientation_t current_orientation()
+  {
+    return neui_detail::android_orientation_of(g_rotation, g_disp_w, g_disp_h);
+  }
+
+  // EV_ROTATION: the display turned (also by 180 degrees: no size change).
+  void handle_rotation(const Record& r)
+  {
+    const neui_android_orientation_t before = current_orientation();
+    g_rotation = static_cast<int>(r.a);
+    g_disp_w   = static_cast<int>(r.b);
+    g_disp_h   = static_cast<int>(r.c);
+    const neui_android_orientation_t now = current_orientation();
+    if (before != NEUI_ANDROID_ORIENTATION_UNKNOWN && now != before)
+      broadcast_android_env(NEUI_ANDROID_ENV_ORIENTATION);
+  }
+
+  // ---- Stage 7: documents (the file dialog's cache) ----------------------------------
+
+  const std::string& cache_dir()
+  {
+    std::string& c = cache_dir_cached();
+    if (c.empty() && g_files) {
+      JNIEnv* e = env();
+      if (e) {
+        auto js = static_cast<jstring>(e->CallStaticObjectMethod(g_files, m_files_cache));
+        if (!jni_failed(e) && js) c = utf8_from(e, js);
+        if (js) e->DeleteLocalRef(js);
+      }
+    }
+    return c;
+  }
+
+  bool make_dirs(const std::string& path)
+  {
+    std::string cur;
+    for (size_t i = 0; i <= path.size(); ++i) {
+      if (i < path.size() && path[i] != '/') { cur += path[i]; continue; }
+      if (!cur.empty() && mkdir(cur.c_str(), 0700) != 0 && errno != EEXIST) return false;
+      if (i < path.size()) cur += '/';
+    }
+    return true;
+  }
+
+  int remove_entry(const char* p, const struct stat*, int, struct FTW*)
+  {
+    return std::remove(p);
+  }
+
+  void remove_tree(const std::string& dir)
+  {
+    if (dir.empty()) return;
+    nftw(dir.c_str(), remove_entry, 16, FTW_DEPTH | FTW_PHYS);
+  }
+
+  // The directory of a linked path is watched for the client closing a file it
+  // wrote, or renaming one onto the path.
+  void watch_document(const std::string& path)
+  {
+    if (g_inotify < 0) return;
+    const std::string dir = neui_detail::path_parent(path);
+    const int wd = inotify_add_watch(g_inotify, dir.c_str(), IN_CLOSE_WRITE | IN_MOVED_TO);
+    if (wd < 0) {
+      __android_log_print(ANDROID_LOG_WARN, k_tag, "cannot watch %s: errno %d", dir.c_str(), errno);
+      return;
+    }
+    watched_dirs()[wd] = dir;
+  }
+
+  // What inotify has: linked paths written since (android_note_written).
+  void drain_inotify()
+  {
+    if (g_inotify < 0) return;
+    alignas(inotify_event) char buf[4096];
+    for (;;) {
+      const ssize_t n = read(g_inotify, buf, sizeof buf);
+      if (n <= 0) break;
+      for (char* p = buf; p < buf + n;) {
+        const auto* ev = reinterpret_cast<const inotify_event*>(p);
+        if (ev->len > 0 && (ev->mask & (IN_CLOSE_WRITE | IN_MOVED_TO))) {
+          auto it = watched_dirs().find(ev->wd);
+          if (it != watched_dirs().end())
+            neui_detail::android_note_written(neui_detail::path_join(it->second, ev->name));
+        }
+        if (ev->mask & IN_IGNORED) watched_dirs().erase(ev->wd);
+        // The kernel dropped events: any linked path may have been written.
+        // Each is compared at the flush (only a real change is copied).
+        if (ev->mask & IN_Q_OVERFLOW) neui_detail::android_note_all_written();
+        p += sizeof(inotify_event) + ev->len;
+      }
+    }
+  }
+
+  // Every written linked path to its document, at a loop turn (client code:
+  // the environment event). Called when inotify wakes the loop AND on every
+  // turn that finds a write-back pending however it was noticed (a
+  // commit_document drains inotify and may mark other paths), so none waits
+  // for an unrelated event.
+  void service_documents()
+  {
+    drain_inotify();
+    if (!neui_detail::android_documents_pending()) return;
+    if (neui_detail::android_flush_documents() > 0)
+      broadcast_android_env(NEUI_ANDROID_ENV_DOCUMENT);
+  }
+
+  // A path's link went (release_document): its directory's watch and the
+  // directory (the cache copy) go.
+  void seam_release_document(const std::string& path)
+  {
+    const std::string dir = neui_detail::path_parent(path);
+    for (auto it = watched_dirs().begin(); it != watched_dirs().end(); ++it) {
+      if (it->second != dir) continue;
+      if (g_inotify >= 0) inotify_rm_watch(g_inotify, it->first);
+      watched_dirs().erase(it);
+      break;
+    }
+    remove_tree(dir);
+  }
+
+  // A document's bytes into `path`; their count, or -1.
+  int64_t copy_from_document(const std::string& uri, const std::string& path)
+  {
+    JNIEnv* e = env();
+    if (!e || !g_files) return -1;
+    jstring ju = neui_hwui_backend::new_jstring(e, uri.c_str());
+    jstring jp = neui_hwui_backend::new_jstring(e, path.c_str());
+    jlong n = -1;
+    if (!jni_failed(e) && ju && jp) {
+      n = e->CallStaticLongMethod(g_files, m_files_from, ju, jp);
+      if (jni_failed(e)) n = -1;
+    }
+    if (ju) e->DeleteLocalRef(ju);
+    if (jp) e->DeleteLocalRef(jp);
+    return static_cast<int64_t>(n);
+  }
+
+  // ---- Stage 7: drag and drop -----------------------------------------------------------
+
+  // The drag left the frame it was over (or ended there without a drop).
+  void dnd_out()
+  {
+    const int over = g_dnd_over;
+    g_dnd_over = 0;
+    if (AndroidFrame* o = find_frame(over))
+      if (o->session) o->session->dispatch_dnd_leave();   // client code
+  }
+
+  // The drag is over frame `f` at frame-local (x, y): ENTER when it comes from
+  // elsewhere, else MOVE. The accepted action. A frame whose input is blocked
+  // (a modal dialog, a message box over it) takes nothing.
+  uint32_t dnd_over(AndroidFrame* f, float x, float y, const std::vector<const char*>& fmts,
+                    uint32_t suggested, uint32_t buttonmap)
+  {
+    if (!f || !f->session || frame_blocked(f)) { dnd_out(); return 0; }
+    Session* s = f->session;
+    const int lx = static_cast<int>(x), ly = static_cast<int>(y);
+    const char* const* p = fmts.empty() ? nullptr : fmts.data();
+    const auto n = static_cast<uint32_t>(fmts.size());
+    if (g_dnd_over != f->id) {
+      const uint32_t idx = f->widget_index;
+      const int id = f->id;
+      dnd_out();
+      if (!find_frame(id)) return 0;   // the LEAVE handler closed it
+      g_dnd_over = id;
+      return s->dispatch_dnd_enter(idx, lx, ly, p, n, suggested, buttonmap);
+    }
+    return s->dispatch_dnd_move(f->widget_index, lx, ly, p, n, suggested, buttonmap);
+  }
+
+  // Drop on `f`: a last move at the drop point (as XDND's position before the
+  // drop), then the drop if the target still accepts it. The action taken.
+  uint32_t dnd_drop(AndroidFrame* f, float x, float y, const std::vector<const char*>& fmts,
+                    uint32_t suggested, uint32_t buttonmap, neui_detail::DataItem* item)
+  {
+    const int id = f ? f->id : 0;
+    if (dnd_over(f, x, y, fmts, suggested, buttonmap) == 0) { dnd_out(); return 0; }
+    if (!(f = find_frame(id)) || !f->session) { g_dnd_over = 0; return 0; }
+    g_dnd_over = 0;
+    return f->session->dispatch_dnd_drop(f->widget_index, static_cast<int>(x), static_cast<int>(y),
+                                         fmts.empty() ? nullptr : fmts.data(),
+                                         static_cast<uint32_t>(fmts.size()), suggested, buttonmap, item);
+  }
+
+  void dnd_verdict(int frame, uint32_t action)
+  {
+    JNIEnv* e = env();
+    if (!e || !g_dnd) return;
+    e->CallStaticVoidMethod(g_dnd, m_dnd_verdict, static_cast<jint>(frame), static_cast<jint>(action));
+    jni_failed(e);
+  }
+
+  void dnd_release(int drop_id)
+  {
+    if (drop_id == 0) return;
+    JNIEnv* e = env();
+    if (!e || !g_dnd) return;
+    e->CallStaticVoidMethod(g_dnd, m_dnd_release, static_cast<jint>(drop_id));
+    jni_failed(e);
+  }
+
+  // A drop's documents, once the drop is accepted: each copied to
+  // <cache>/neui-drop/<n>/<name> and listed as a file:// URI; the first of
+  // each type also under its own MIME type as bytes - up to
+  // k_android_drop_inline_max, a larger one by its path only (as on the web,
+  // which has no such cap). The previous accepted drop's directory goes now
+  // (kept "until the next drop", as on the web): a refused drop copies and
+  // deletes nothing.
+  void drop_documents(const std::vector<std::string>& uris, neui_detail::DataItem& item)
+  {
+    if (uris.empty()) return;
+    const std::string& cache = cache_dir();
+    if (cache.empty()) return;
+    remove_tree(last_drop_dir());
+    const std::string dir = neui_detail::android_drop_dir(cache, ++g_drop_seq);
+    last_drop_dir() = dir;
+    if (!make_dirs(dir)) return;
+    std::string list;
+    std::vector<std::string> taken;
+    for (const std::string& uri : uris) {
+      std::string leaf = neui_detail::android_doc_leaf(call_string(g_files, m_files_name, uri));
+      std::string path = neui_detail::path_join(dir, leaf);
+      for (int k = 2; access(path.c_str(), F_OK) == 0; ++k)   // two documents, one name
+        path = neui_detail::path_join(dir, std::to_string(k) + "-" + leaf);
+      if (copy_from_document(uri, path) < 0) {
+        __android_log_print(ANDROID_LOG_WARN, k_tag, "dropped document not readable, left out");
+        std::remove(path.c_str());
+        continue;
+      }
+      list += neui_detail::android_file_uri(path) + "\r\n";
+      const std::string type = call_string(g_files, m_files_type, uri);
+      bool have = false;
+      for (const std::string& t : taken) if (t == type) have = true;
+      if (type.empty() || type.find('/') == std::string::npos || have) continue;
+      struct stat st;
+      if (stat(path.c_str(), &st) != 0 || st.st_size < 0 ||
+          static_cast<uint64_t>(st.st_size) > neui_detail::k_android_drop_inline_max) {
+        __android_log_print(ANDROID_LOG_INFO, k_tag, "dropped document over the inline cap: by path only");
+        continue;
+      }
+      taken.push_back(type);
+      std::vector<char> bytes;
+      bytes.reserve(static_cast<size_t>(st.st_size));
+      if (FILE* fp = std::fopen(path.c_str(), "rb")) {
+        char buf[65536];
+        for (size_t n; (n = std::fread(buf, 1, sizeof buf, fp)) > 0 &&
+                       bytes.size() + n <= neui_detail::k_android_drop_inline_max;)
+          bytes.insert(bytes.end(), buf, buf + n);
+        std::fclose(fp);
+        item.set_format(type, bytes.data(), static_cast<uint32_t>(bytes.size()));   // <= the cap: fits
+      }
+    }
+    if (!list.empty()) item.set_format(NEUI_MIME_URI_LIST, list.data(), static_cast<uint32_t>(list.size()));
+  }
+
+  // EV_DND: a drag from another app over frame `f` (org.neui.NeuiDnd). Android
+  // has no modifier convention for it: the drag offers COPY. Each dispatch
+  // reads formats of its own (a copy), so a nested loop run from a handler -
+  // which may handle the next EV_DND and replace the drag's state - cannot
+  // pull them from under it.
+  void handle_dnd(AndroidFrame* f, const Record& r)
+  {
+    const int kind = r.i[0];
+    const float d = f->density > 0.0f ? f->density : 1.0f;
+    const float x = r.a / d, y = r.b / d;
+    ExtDrag& ext = ext_drag();
+    if (kind == 1) {   // ENTER: the formats, from its ClipDescription
+      ext.frame = f->id;
+      ext.mimes = neui_detail::android_drop_formats(neui_detail::android_split_lines(r.text));
+    }
+    if (ext.frame != f->id) {   // no ENTER for this frame (dropped while blocked)
+      ext.frame = f->id;
+      ext.mimes.clear();
+    }
+    const std::vector<std::string> mimes = ext.mimes;
+    std::vector<const char*> fmts;
+    for (auto& m : mimes) fmts.push_back(m.c_str());
+    const uint32_t allowed = NEUI_DND_ACTION_COPY;
+    const uint32_t sugg = neui_detail::dnd_suggest_action(allowed, false, false);
+    const int frame = f->id;
+    switch (kind) {
+      case 1:
+      case 2: {
+        const uint32_t act = dnd_over(f, x, y, fmts, sugg, 0) & allowed;
+        dnd_verdict(frame, act);
+        break;
+      }
+      case 3:
+      case 5:
+        if (g_dnd_over == frame) dnd_out();
+        if (kind == 5) ext_drag() = ExtDrag();
+        break;
+      case 4: {
+        // A last move at the drop point with the formats the drag offered; only
+        // when the target still accepts are the documents copied (another
+        // app's provider, under the permission NeuiDnd holds for this drop)
+        // and the drop dispatched with the formats the item really has.
+        ext_drag() = ExtDrag();
+        const uint32_t act = dnd_over(f, x, y, fmts, sugg, 0) & allowed;
+        if (act == 0) {
+          dnd_out();
+          dnd_release(r.i[1]);
+          break;
+        }
+        neui_detail::DataItem item;
+        if (!r.text2.empty())
+          item.set_format(NEUI_MIME_TEXT, r.text2.data(), static_cast<uint32_t>(r.text2.size()));
+        if (!r.text3.empty())
+          item.set_format(NEUI_MIME_HTML, r.text3.data(), static_cast<uint32_t>(r.text3.size()));
+        drop_documents(neui_detail::android_split_lines(r.text4), item);
+        dnd_release(r.i[1]);
+        std::vector<std::string> have;
+        std::vector<const char*> hf;
+        item.for_each_mime([&](const std::string& m) { have.push_back(m); });
+        for (auto& m : have) hf.push_back(m.c_str());
+        AndroidFrame* g = find_frame(frame);
+        if (!g || !g->session || g_dnd_over != frame) { dnd_out(); break; }
+        g_dnd_over = 0;
+        g->session->dispatch_dnd_drop(g->widget_index, static_cast<int>(x), static_cast<int>(y),
+                                      hf.empty() ? nullptr : hf.data(), static_cast<uint32_t>(hf.size()),
+                                      sugg, 0, &item);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  // The in-app drag lets go of its pointer stream: the source frame's mouse
+  // buttons are the drag's last view of them (its release record is no
+  // second release), the classifier has forgotten the gesture, nothing is
+  // pressed, and the preview goes. After this, records of that frame are the
+  // frame's again - a dialog or popup opened from the drop handler gets its
+  // first tap.
+  void drag_release_stream(AppDrag* d)
+  {
+    // Once: after the drop handler ran, the frame's gesture is somebody
+    // else's (a tap on a dialog the handler opened).
+    const bool first = !d->released;
+    d->released = true;
+    if (AndroidFrame* g = first ? find_frame(d->frame) : nullptr) {
+      g->mouse_buttons = d->mouse ? d->buttons : 0u;
+      g->gesture.reset();
+      if (g->session) g->session->set_pressed(0);
+    }
+    if (JNIEnv* e = env()) {
+      if (g_dnd) {
+        e->CallStaticVoidMethod(g_dnd, m_dnd_hide);
+        jni_failed(e);
+      }
+    }
+  }
+
+  // A nested loop begins (a modal show, popup_menu, a message box, a file
+  // dialog) while an in-app drag runs: the drag ends, cancelled - the loop
+  // needs the pointer, and the drag cannot go on under a modal UI; begin_drag
+  // returns NONE. Inside the drag's ENTER / MOVE dispatch the target hears
+  // LEAVE when its handler returns; from anywhere else (a timer handler, a
+  // key handler) it hears LEAVE now, before the loop runs. (A drop has
+  // already given up the stream before its dispatch, see drag_record.)
+  void drag_yield_to_nested_loop()
+  {
+    AppDrag* d = g_drag;
+    if (!d || !d->running) return;
+    d->running = false;
+    drag_release_stream(d);
+    if (d->in_dispatch) d->cancelled_in_dispatch = true;
+    else dnd_out();   // client code: the LEAVE
+  }
+
+  // A record while an in-app drag runs: the drag's own pointer stream drives
+  // it (true: taken). Escape and Back cancel it; another frame's pointer input
+  // is dropped (the drag owns the pointer); everything else goes on as usual.
+  bool drag_record(const Record& r)
+  {
+    AppDrag* d = g_drag;
+    if (!d || !d->running) return false;
+    switch (r.type) {
+      case EV_KEY:
+        if (r.i[0] == AKEY_EVENT_ACTION_DOWN && r.i[1] == AKEYCODE_ESCAPE) {
+          d->running = false;
+          drag_release_stream(d);
+          dnd_out();
+          g_swallow_esc_up = true;
+          return true;
+        }
+        return false;
+      case EV_BACK:
+        d->running = false;
+        drag_release_stream(d);
+        dnd_out();
+        return true;
+      case EV_TOUCH: case EV_MOUSE: case EV_HOVER: case EV_SCROLL:
+        break;
+      default:
+        return false;
+    }
+    if (r.frame != d->frame) return true;
+    AndroidFrame* f = find_frame(r.frame);
+    if (!f || !f->session) { d->running = false; return true; }
+    const float dens = f->density > 0.0f ? f->density : 1.0f;
+    const float x = r.a / dens, y = r.b / dens;
+    neui_detail::AndroidDragStep step = neui_detail::AndroidDragStep::Ignore;
+    uint32_t bm = 0;
+    d->meta = static_cast<uint32_t>(r.i[4]);
+    if (r.type == EV_TOUCH && !d->mouse) {
+      step = neui_detail::android_drag_touch(r.i[0], r.i[5] != 0);
+      bm = neui_detail::android_buttonmap(0, d->meta, false) | NEUI_MK_LBUTTON;
+    } else if (r.type == EV_MOUSE && d->mouse) {
+      d->buttons = neui_detail::android_mouse_buttons(r.i[0], static_cast<uint32_t>(r.i[3])).buttons;
+      step = neui_detail::android_drag_mouse(r.i[0], d->buttons);
+      bm = neui_detail::android_buttonmap(d->buttons, d->meta, false);
+    }
+    const uint32_t sugg = neui_detail::android_drag_suggest(d->allowed, d->meta);
+    switch (step) {
+      case neui_detail::AndroidDragStep::Over:
+        d->in_dispatch = true;
+        d->accepted = dnd_over(f, x, y, d->fmts, sugg, bm) & d->allowed;   // client code
+        d->in_dispatch = false;
+        if (d->cancelled_in_dispatch) dnd_out();   // a nested loop ended the drag: LEAVE now
+        break;
+      case neui_detail::AndroidDragStep::Drop: {
+        // The stream is given up BEFORE the drop is dispatched: the drop
+        // handler may run a nested loop (a modal dialog, popup_menu) whose
+        // input comes from this frame. `d` lives on begin_drag's stack,
+        // which is still waiting: safe.
+        d->running = false;
+        drag_release_stream(d);
+        d->result = dnd_drop(f, x, y, d->fmts, sugg, bm & ~NEUI_MK_LBUTTON, d->item) & d->allowed;
+        break;
+      }
+      case neui_detail::AndroidDragStep::Cancel:
+        d->running = false;
+        drag_release_stream(d);
+        dnd_out();
+        break;
+      case neui_detail::AndroidDragStep::Ignore:
+        break;
+    }
+    return true;
+  }
+
   // ---- The queue -------------------------------------------------------------------
 
   void drain_pipe()
@@ -2611,8 +3239,23 @@ namespace
         r = queue().front();
         queue().pop_front();
       }
+      // An in-app drag owns the pointer: its stream's records drive it,
+      // Escape and Back cancel it (drag_record).
+      if (g_drag && drag_record(r)) {
+        ime_sync_all();
+        continue;
+      }
+      if (g_swallow_esc_up && r.type == EV_KEY && r.i[1] == AKEYCODE_ESCAPE) {
+        if (r.i[0] == AKEY_EVENT_ACTION_UP) {
+          g_swallow_esc_up = false;
+          continue;
+        }
+        g_swallow_esc_up = false;   // a new press: its own pair
+      }
       switch (r.type) {
         case EV_PAUSE:
+          // An in-app drag ends (the pointer stream is gone with the window).
+          if (g_drag && g_drag->running) { dnd_out(); g_drag->running = false; }
           // Whatever was pressed or panning ends here, without a click.
           for_each_frame(reset_input);
           break;
@@ -2663,9 +3306,25 @@ namespace
           }
           break;
         }
+        case EV_DOC: {
+          // r.frame is the picker's token, as a message box's.
+          auto it = pending_docs().find(r.frame);
+          if (it != pending_docs().end()) {
+            it->second->outcome = static_cast<int>(r.a);
+            it->second->uris    = r.text;
+            it->second->waiting = false;
+          }
+          break;
+        }
+        case EV_ROTATION:
+          handle_rotation(r);
+          break;
         default: {
           AndroidFrame* f = find_frame(r.frame);
-          if (!f || !f->session) break;   // the frame is gone (or never was)
+          if (!f || !f->session) {   // the frame is gone (or never was)
+            if (r.type == EV_DND && r.i[0] == 4) dnd_release(r.i[1]);   // a drop's grant
+            break;
+          }
           // A modal DIALOG or a message box blocks this frame: its input is
           // dropped (focus, surface and Back records still pass - Back is
           // routed session-wide).
@@ -2692,6 +3351,7 @@ namespace
             case EV_SCROLL: handle_scroll(f, r); break;
             case EV_KEY:    handle_key(f, r);    break;
             case EV_IME_EDIT: handle_ime_edit(f, r); break;
+            case EV_DND: handle_dnd(f, r); break;
             default: break;
           }
           break;
@@ -2719,12 +3379,18 @@ namespace
     service_timers();
     if (over()) return;
     ime_sync_all();   // a timer handler may have changed text
+    if (neui_detail::android_documents_pending()) {
+      service_documents();   // client code (an event)
+      if (over()) return;
+    }
     if (any_paint_pending()) request_vsync();
     if (!g_vsync_due) {
       int fd = 0, events = 0;
       void* data = nullptr;
       const int id = ALooper_pollOnce(wait_timeout_ms(cap_ms), &fd, &events, &data);
       if (id == IDENT_WAKE) drain_pipe();
+      if (id == IDENT_INOTIFY) service_documents();   // client code (an event)
+      if (over()) return;
       drain_queue(keep);
       if (over()) return;
     }
@@ -2891,6 +3557,122 @@ namespace
     return a;
   }
 
+  // ---- Stage 7: NEUI_API_ANDROID seams (hosts/shared/android/android_api.h) ----------
+
+  bool seam_session_valid(uint32_t id) { return session_by_id(id) != nullptr; }
+
+  AndroidFrame* frame_of(neui_session_t session, neui_widget_t frame)
+  {
+    Session* s = session_by_id(session.session);
+    if (!s || ((frame.id >> 16) & 0xffff) != (session.session & 0xffff)) return nullptr;
+    const uint32_t idx = frame.id & 0xffff;
+    if (!s->_widgets.exists(idx)) return nullptr;
+    auto& wd = s->_widgets[idx];
+    if (!wd.is_frame() || !wd.native_handle) return nullptr;
+    return static_cast<AndroidFrame*>(wd.native_handle);
+  }
+
+  // A frame widget of a live session - realized or not: an APPWINDOW gets its
+  // native handle at show(), and the frame-scoped setters act on process-wide
+  // state (the Activity's window), so a call before show() applies at once.
+  bool seam_frame_valid(neui_session_t session, neui_widget_t frame)
+  {
+    Session* s = session_by_id(session.session);
+    if (!s || ((frame.id >> 16) & 0xffff) != (session.session & 0xffff)) return false;
+    const uint32_t idx = frame.id & 0xffff;
+    return s->_widgets.exists(idx) && s->_widgets[idx].is_frame();
+  }
+
+  void bridge_call(jmethodID m, jvalue v)
+  {
+    JNIEnv* e = env();
+    if (!e || !g_bridge || !m) return;
+    e->CallStaticVoidMethodA(g_bridge, m, &v);
+    jni_failed(e);
+  }
+
+  void seam_keep_on(bool on)          { jvalue v; v.z = on ? JNI_TRUE : JNI_FALSE; bridge_call(m_keep_on, v); }
+  void seam_orientation(int o)        { jvalue v; v.i = o; bridge_call(m_orientation, v); }
+  void seam_bars(bool hidden)         { jvalue v; v.z = hidden ? JNI_TRUE : JNI_FALSE; bridge_call(m_bars, v); }
+
+  bool seam_display(int* rotation, int* w, int* h)
+  {
+    if (g_rotation < 0) return false;
+    *rotation = g_rotation;
+    *w = g_disp_w;
+    *h = g_disp_h;
+    return true;
+  }
+
+  // The APPWINDOW's soft-keyboard inset (dp); a DIALOG's window is panned by
+  // the system: 0.
+  bool seam_keyboard_inset(neui_session_t session, neui_widget_t frame, int* dp)
+  {
+    AndroidFrame* f = frame_of(session, frame);
+    if (!f) return false;
+    *dp = f->is_dialog ? 0 : f->ime_b;
+    return true;
+  }
+
+  int seam_sdk_int()
+  {
+    static int sdk = 0;
+    if (sdk == 0) {
+      JNIEnv* e = env();
+      if (e && g_bridge && m_sdk) {
+        sdk = e->CallStaticIntMethod(g_bridge, m_sdk);
+        if (jni_failed(e)) sdk = 0;
+      }
+    }
+    return sdk;
+  }
+
+  // 0 = a copy may take as long as the provider needs; else the uptime (ms)
+  // at which NeuiFiles.copyToDocument gives up (the bounded flush at exit).
+  uint64_t g_copy_deadline_ms = 0;
+
+  bool copy_time_left() { return g_copy_deadline_ms == 0 || now_ms() < g_copy_deadline_ms; }
+
+  bool seam_copy_to_document(const std::string& path, const std::string& uri)
+  {
+    // What inotify already has about this file first: the write being
+    // committed must not be copied a second time at the next loop turn
+    // (android_copy_document clears its pending mark after this).
+    drain_inotify();
+    JNIEnv* e = env();
+    if (!e || !g_files) return false;
+    jstring jp = neui_hwui_backend::new_jstring(e, path.c_str());
+    jstring ju = neui_hwui_backend::new_jstring(e, uri.c_str());
+    bool ok = false;
+    if (!jni_failed(e) && jp && ju) {
+      ok = e->CallStaticBooleanMethod(g_files, m_files_to, jp, ju,
+                                      static_cast<jlong>(g_copy_deadline_ms)) == JNI_TRUE;
+      if (jni_failed(e)) ok = false;
+    }
+    if (jp) e->DeleteLocalRef(jp);
+    if (ju) e->DeleteLocalRef(ju);
+    return ok;
+  }
+
+  const neui_detail::AndroidSeams& android_seams_of_platform()
+  {
+    static neui_detail::AndroidSeams s = [] {
+      neui_detail::AndroidSeams v;
+      v.session_valid        = &seam_session_valid;
+      v.frame_valid          = &seam_frame_valid;
+      v.apply_keep_screen_on = &seam_keep_on;
+      v.apply_orientation    = &seam_orientation;
+      v.apply_bars_hidden    = &seam_bars;
+      v.display              = &seam_display;
+      v.keyboard_inset       = &seam_keyboard_inset;
+      v.sdk_int              = &seam_sdk_int;
+      v.copy_to_document     = &seam_copy_to_document;
+      v.release_document     = &seam_release_document;
+      return v;
+    }();
+    return s;
+  }
+
 } // namespace
 
   // ---- Entry points for android_main.cpp -----------------------------------------
@@ -2977,6 +3759,46 @@ namespace
       g_clip = nullptr;
       return false;
     }
+    // Stage 7: NeuiFiles, NeuiDnd and NeuiBridge's window-state setters.
+    jclass fc = e->FindClass("org/neui/NeuiFiles");
+    jclass nc = fc ? e->FindClass("org/neui/NeuiDnd") : nullptr;
+    if (!fc || !nc) {
+      jni_failed(e);
+      __android_log_print(ANDROID_LOG_ERROR, k_tag, "org.neui.NeuiFiles / NeuiDnd is missing");
+      g_bridge = nullptr;
+      return false;
+    }
+    g_files = static_cast<jclass>(e->NewGlobalRef(fc));
+    e->DeleteLocalRef(fc);
+    g_dnd = static_cast<jclass>(e->NewGlobalRef(nc));
+    e->DeleteLocalRef(nc);
+    m_files_request = e->GetStaticMethodID(g_files, "request",
+        "(IZ[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLjava/lang/String;)Z");
+    m_files_cancel  = e->GetStaticMethodID(g_files, "cancel", "(I)V");
+    m_files_cache   = e->GetStaticMethodID(g_files, "cacheDir", "()Ljava/lang/String;");
+    m_files_name    = e->GetStaticMethodID(g_files, "displayName", "(Ljava/lang/String;)Ljava/lang/String;");
+    m_files_type    = e->GetStaticMethodID(g_files, "typeOf", "(Ljava/lang/String;)Ljava/lang/String;");
+    m_files_from    = e->GetStaticMethodID(g_files, "copyFromDocument", "(Ljava/lang/String;Ljava/lang/String;)J");
+    m_files_to      = e->GetStaticMethodID(g_files, "copyToDocument", "(Ljava/lang/String;Ljava/lang/String;J)Z");
+    m_dnd_target    = e->GetStaticMethodID(g_dnd, "setTarget", "(IZ)V");
+    m_dnd_verdict   = e->GetStaticMethodID(g_dnd, "verdict", "(II)V");
+    m_dnd_release   = e->GetStaticMethodID(g_dnd, "release", "(I)V");
+    m_dnd_show      = e->GetStaticMethodID(g_dnd, "showPreview", "(I[BIIIIFF)V");
+    m_dnd_hide      = e->GetStaticMethodID(g_dnd, "hidePreview", "()V");
+    m_keep_on       = e->GetStaticMethodID(g_bridge, "setKeepScreenOn", "(Z)V");
+    m_orientation   = e->GetStaticMethodID(g_bridge, "setRequestedOrientation", "(I)V");
+    m_bars          = e->GetStaticMethodID(g_bridge, "setBarsHidden", "(Z)V");
+    m_sdk           = e->GetStaticMethodID(g_bridge, "sdkInt", "()I");
+    if (!m_files_request || !m_files_cancel || !m_files_cache || !m_files_name || !m_files_type ||
+        !m_files_from || !m_files_to || !m_dnd_target || !m_dnd_verdict || !m_dnd_release ||
+        !m_dnd_show || !m_dnd_hide || !m_keep_on || !m_orientation || !m_bars || !m_sdk) {
+      jni_failed(e);
+      __android_log_print(ANDROID_LOG_ERROR, k_tag, "a Stage 7 glue method is missing");
+      g_bridge = nullptr;
+      g_files = nullptr;
+      g_dnd = nullptr;
+      return false;
+    }
     std::lock_guard<std::mutex> lock(queue_mutex());
     ensure_pipe_locked();
     return true;
@@ -3034,8 +3856,52 @@ namespace
     push_record(r);
   }
 
+  // The UI thread (NeuiBridge.nativePostText): EV_DOC.
+  void android_post_text(int type, int frame, int a, std::string&& text)
+  {
+    Record r;
+    r.type = type; r.frame = frame;
+    r.a = static_cast<float>(a);
+    r.text = std::move(text);
+    push_record(r);
+  }
+
+  // The UI thread (NeuiBridge.nativePostDnd): a drag from another app.
+  void android_post_dnd(int frame, int kind, float x, float y, int drop_id, std::string&& mimes,
+                        std::string&& text, std::string&& html, std::string&& uris)
+  {
+    Record r;
+    r.type = EV_DND; r.frame = frame;
+    r.a = x; r.b = y;
+    r.i[0] = kind;
+    r.i[1] = drop_id;
+    r.text  = std::move(mimes);
+    r.text2 = std::move(text);
+    r.text3 = std::move(html);
+    r.text4 = std::move(uris);
+    push_record(r);
+  }
+
   void android_main_returned(int code)
   {
+    // A document the client wrote just before main() returned still reaches
+    // its document: the write-backs inotify has are done now, before the
+    // process exits - within 3 s in all (d/android.h), so a slow provider
+    // cannot keep a finished app alive.
+    drain_inotify();
+    if (neui_detail::android_documents_pending()) {
+      g_copy_deadline_ms = now_ms() + 3000;
+      neui_detail::android_flush_documents(&copy_time_left);
+      int left = 0;
+      for (auto& kv : neui_detail::android_documents()) {
+        if (kv.second.pending) ++left;
+        if (kv.second.state == NEUI_ANDROID_DOC_FAILED)
+          __android_log_print(ANDROID_LOG_WARN, k_tag, "at exit: a write-back failed or ran out of time");
+      }
+      if (left > 0)
+        __android_log_print(ANDROID_LOG_WARN, k_tag, "at exit: %d write-back(s) not done within 3 s", left);
+      g_copy_deadline_ms = 0;
+    }
     JNIEnv* e = env();
     if (!e || !g_bridge) return;
     e->CallStaticVoidMethod(g_bridge, m_main_returned, static_cast<jint>(code));
@@ -3065,6 +3931,17 @@ namespace
     if (const char* v = getenv("NEUI_ANDROID_IME_LOG")) g_ime_log = v[0] == '1';
     neui_detail::metrics_add_measure_seam(&metrics_measure_android);
     neui_detail::metrics_add_safe_area_seam(&metrics_safe_area_android);
+    // NEUI_API_ANDROID (added, not assigned).
+    neui_detail::android_add_seams(&android_seams_of_platform());
+    // File-dialog paths: what an earlier process left in the cache is stale
+    // (d/android.h); writes to the paths this one hands out are watched.
+    if (!cache_dir().empty()) {
+      remove_tree(neui_detail::path_join(cache_dir(), "neui-docs"));
+      remove_tree(neui_detail::path_join(cache_dir(), "neui-drop"));
+    }
+    g_inotify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (g_looper && g_inotify >= 0)
+      ALooper_addFd(g_looper, g_inotify, IDENT_INOTIFY, ALOOPER_EVENT_INPUT, nullptr, nullptr);
     if (JNIEnv* e = env()) {
       if (g_bridge) {
         const bool night = e->CallStaticBooleanMethod(g_bridge, m_night) != JNI_FALSE;
@@ -3236,7 +4113,9 @@ namespace
     platform_init();
     int fd = 0, events = 0;
     void* data = nullptr;
-    if (ALooper_pollOnce(0, &fd, &events, &data) == IDENT_WAKE) drain_pipe();
+    const int id = ALooper_pollOnce(0, &fd, &events, &data);
+    if (id == IDENT_WAKE) drain_pipe();
+    if (id == IDENT_INOTIFY || neui_detail::android_documents_pending()) service_documents();
     drain_queue();
     service_timers();
     g_vsync_due = false;
@@ -3254,6 +4133,7 @@ namespace
   bool platform_run_modal_until(bool* keep_running)
   {
     platform_init();
+    drag_yield_to_nested_loop();   // a nested loop begins: an in-app drag ends (LEAVE: client code)
     ++g_loop_depth;
     while (keep_running && *keep_running && !g_quit && !g_ending) loop_turn(-1, keep_running);
     --g_loop_depth;
@@ -3516,18 +4396,158 @@ namespace
     return in.has_text || in.has_html;
   }
 
-  // ---- Drag and drop: Stage 7 -------------------------------------------------------
-  bool platform_dnd_register_window(void* /*native_handle*/, void* /*session_ptr*/,
-                                    uint32_t /*frame_widget_id*/)             { return false; }
-  void platform_dnd_accepted_formats_changed(void*, void*, uint32_t) {}
-  void platform_dnd_unregister_window(void* /*native_handle*/)                {}
-  uint32_t platform_dnd_begin_drag(void* /*native_handle*/, neui_detail::DataItem* /*item*/,
-                                   uint32_t /*allowed_actions*/, void* /*preview_native*/,
-                                   int /*hot_x*/, int /*hot_y*/)              { return 0; }
-  void* platform_make_drag_preview(const uint8_t* /*bgra_premul*/, uint32_t /*w_px*/,
-                                   uint32_t /*h_px*/, float /*scale*/)        { return nullptr; }
-  bool  platform_dnd_update_drag_preview(void* /*preview_native*/, int /*hot_x*/,
-                                         int /*hot_y*/)                       { return false; }
+  // ---- Drag and drop (Stage 7) --------------------------------------------------------
+  // Drop target: the frame's view answers Android's drag events while the frame
+  // is registered (org.neui.NeuiDnd; handle_dnd). Drag source: an in-app drag
+  // that takes over the pointer stream it was started from (below); dragging
+  // out to another app is deferred (plans "Deferred").
+
+  bool platform_dnd_register_window(void* native_handle, void* /*session_ptr*/,
+                                    uint32_t /*frame_widget_id*/)
+  {
+    auto* f = static_cast<AndroidFrame*>(native_handle);
+    if (!f || !g_dnd) return false;
+    JNIEnv* e = env();
+    if (!e) return false;
+    e->CallStaticVoidMethod(g_dnd, m_dnd_target, static_cast<jint>(f->id), JNI_TRUE);
+    if (jni_failed(e)) return false;
+    f->drop_target = true;
+    return true;
+  }
+
+  void platform_dnd_accepted_formats_changed(void*, void*, uint32_t) {}   // no per-type registration
+
+  void platform_dnd_unregister_window(void* native_handle)
+  {
+    auto* f = static_cast<AndroidFrame*>(native_handle);
+    if (!f || !f->drop_target) return;
+    f->drop_target = false;
+    if (g_dnd_over == f->id) g_dnd_over = 0;   // the frame is going: no LEAVE
+    if (JNIEnv* e = env()) {
+      e->CallStaticVoidMethod(g_dnd, m_dnd_target, static_cast<jint>(f->id), JNI_FALSE);
+      jni_failed(e);
+    }
+  }
+
+  // The in-app drag's preview: premultiplied pixels, shown by the UI thread
+  // over the frame's view and moved with the pointer there (NeuiDnd).
+  struct AndroidDragPreview
+  {
+    std::vector<uint8_t> rgba;   // premultiplied RGBA (Bitmap.copyPixelsFromBuffer's order)
+    uint32_t w_px = 0, h_px = 0;
+    float    scale = 1.0f;       // the asset's pixels per logical px
+  };
+
+  void* platform_make_drag_preview(const uint8_t* bgra_premul, uint32_t w_px, uint32_t h_px, float scale)
+  {
+    if (!bgra_premul || w_px == 0 || h_px == 0) return nullptr;
+    auto* p = new AndroidDragPreview();
+    const size_t n = static_cast<size_t>(w_px) * h_px;
+    p->rgba.resize(n * 4);
+    for (size_t i = 0; i < n; ++i) {   // BGRA -> RGBA, still premultiplied
+      p->rgba[i * 4 + 0] = bgra_premul[i * 4 + 2];
+      p->rgba[i * 4 + 1] = bgra_premul[i * 4 + 1];
+      p->rgba[i * 4 + 2] = bgra_premul[i * 4 + 0];
+      p->rgba[i * 4 + 3] = bgra_premul[i * 4 + 3];
+    }
+    p->w_px = w_px;
+    p->h_px = h_px;
+    p->scale = scale > 0.0f ? scale : 1.0f;
+    return p;
+  }
+
+  namespace
+  {
+    // Hands a preview to the UI thread for frame `frame` (null: none).
+    void show_drag_preview(int frame, const AndroidDragPreview* p, int hot_x, int hot_y)
+    {
+      JNIEnv* e = env();
+      AndroidFrame* f = find_frame(frame);
+      if (!e || !g_dnd || !f) return;
+      if (!p) {
+        e->CallStaticVoidMethod(g_dnd, m_dnd_hide);
+        jni_failed(e);
+        return;
+      }
+      jbyteArray px = e->NewByteArray(static_cast<jsize>(p->rgba.size()));
+      if (jni_failed(e) || !px) return;
+      e->SetByteArrayRegion(px, 0, static_cast<jsize>(p->rgba.size()),
+                            reinterpret_cast<const jbyte*>(p->rgba.data()));
+      // On screen: the asset's logical size at the frame's density.
+      const float dens = f->density > 0.0f ? f->density : 1.0f;
+      const float k = dens / p->scale;
+      const auto w = static_cast<jint>(std::lround(static_cast<double>(p->w_px) * k));
+      const auto h = static_cast<jint>(std::lround(static_cast<double>(p->h_px) * k));
+      e->CallStaticVoidMethod(g_dnd, m_dnd_show, static_cast<jint>(frame), px,
+                              static_cast<jint>(p->w_px), static_cast<jint>(p->h_px), w > 0 ? w : 1,
+                              h > 0 ? h : 1, hot_x >= 0 ? static_cast<jfloat>(hot_x * dens) : -1.0f,
+                              hot_y >= 0 ? static_cast<jfloat>(hot_y * dens) : -1.0f);
+      jni_failed(e);
+      e->DeleteLocalRef(px);
+    }
+  }
+
+  bool platform_dnd_update_drag_preview(void* preview_native, int hot_x, int hot_y)
+  {
+    std::unique_ptr<AndroidDragPreview> p(static_cast<AndroidDragPreview*>(preview_native));
+    if (!p || !g_drag || !g_drag->running) return false;
+    show_drag_preview(g_drag->frame, p.get(), hot_x, hot_y);
+    return true;
+  }
+
+  // An in-app drag: blocking, a nested loop until the pointer that started it
+  // is released (the drop), the stream is cancelled, Escape or Back. It takes
+  // over that pointer stream - the touch classifier's gesture (or the mouse
+  // press) the client called this from: the classifier forgets the gesture
+  // and the pressed widget is cleared without an UP or a CLICK (as a desktop
+  // OS drag loop swallows the release). Targets are the drop targets of the
+  // frame it started in: a touch stream stays with its window on Android.
+  // Called with nothing held (no touch, no mouse button), it returns NONE at
+  // once, as a desktop drag ends when the button is already up. Returns the
+  // negotiated action, NONE when cancelled or refused.
+  uint32_t platform_dnd_begin_drag(void* native_handle, neui_detail::DataItem* item,
+                                   uint32_t allowed_actions, void* preview_native,
+                                   int hot_x, int hot_y)
+  {
+    std::unique_ptr<AndroidDragPreview> preview(static_cast<AndroidDragPreview*>(preview_native));
+    auto* f = static_cast<AndroidFrame*>(native_handle);
+    if (!f || !item || !f->session || g_drag || g_ending || g_quit || frame_blocked(f)) return 0;
+    if (g_in_paint) {   // a paint never runs a nested loop of its own making
+      __android_log_print(ANDROID_LOG_WARN, k_tag, "begin_drag during paint refused");
+      return 0;
+    }
+    const bool touch = f->gesture.active();
+    const bool mouse = (f->mouse_buttons & neui_detail::android_input::kButtonPrimary) != 0;
+    if (!touch && !mouse) return 0;
+    AppDrag d;
+    d.frame   = f->id;
+    d.item    = item;
+    d.allowed = allowed_actions ? allowed_actions : (NEUI_DND_ACTION_COPY | NEUI_DND_ACTION_MOVE);
+    d.mouse   = !touch;
+    d.buttons = f->mouse_buttons;
+    item->for_each_mime([&](const std::string& m) { d.mimes.push_back(m); });
+    for (auto& m : d.mimes) d.fmts.push_back(m.c_str());
+    // The stream is the drag's from here: the classifier forgets it (no
+    // actions), the press ends without an UP, no long press fires.
+    f->gesture.reset();
+    f->session->set_pressed(0);
+    const int src_id = f->id;
+    if (preview) show_drag_preview(src_id, preview.get(), hot_x, hot_y);
+    g_drag = &d;
+    ++g_loop_depth;
+    while (d.running && !g_quit && !g_ending) loop_turn(-1, &d.running);
+    --g_loop_depth;
+    const bool ended_under = d.running;   // the loop ended under the drag (quit, session end)
+    d.running = false;
+    g_drag = nullptr;
+    wake();   // records this loop left are the outer loop's
+    // Whatever ended it, the stream is the frame's again and the preview -
+    // also one update_drag_preview made for a drag begun without - goes, also
+    // when the source frame is gone.
+    drag_release_stream(&d);
+    if (ended_under) dnd_out();
+    return ended_under ? 0 : d.result;
+  }
 
   // Cursors: the mouse pointer's PointerIcon over the frame's view. Only a
   // change crosses to the UI thread.
@@ -3649,9 +4669,13 @@ namespace
     if (!f || !g_dialogs || g_ending) return 0;
     JNIEnv* e = env();
     if (!e) return 0;
-    // What is in flight on the owner ends first: its release will not get
-    // through while the box is up. Client code - the owner is looked up again.
+    // A nested loop begins: an in-app drag ends, and its LEAVE is client code
+    // that may close the owner - looked up again by id. Then what is in
+    // flight on the owner ends: its release will not get through while the
+    // box is up (client code too).
     const int owner_id = f->id;
+    drag_yield_to_nested_loop();
+    if (!(f = find_frame(owner_id))) return 0;
     reset_input(f);
     if (!(f = find_frame(owner_id))) return 0;
     const auto m = neui_detail::android_msgbox(flags);
@@ -3709,10 +4733,130 @@ namespace
     return box.result;
   }
 
-  // Stage 7 (the Storage Access Framework). -1 (not 0) so the client can tell
-  // this apart from a cancel.
-  int platform_file_dialog(void* /*native_handle*/, int /*save*/,
-                           const neui_file_dialog_t* /*desc*/,
-                           neui_file_path_cb /*cb*/, void* /*userdata*/)       { return -1; }
+  // The system's document picker (the Storage Access Framework, org.neui.NeuiFiles),
+  // blocking like a message box: the nested loop runs until the picker's
+  // EV_DOC record arrives. An opened document is copied to
+  // <cache>/neui-docs/<n>/<its name> and that path is handed out; a save hands
+  // out such a path for the document the picker created (empty). Every path
+  // stays linked to its document (android_api.h: a write the client closes,
+  // or a rename onto it, is copied back at the next loop turn;
+  // NEUI_API_ANDROID::commit_document does it at once).
+  //
+  // -1: no picker could be shown - no frame, the session ending, another
+  // picker open, NEUI_FD_DIRECTORY (a folder is a tree URI with no path to
+  // give), no picker app on the device. 0: cancelled, also when the session
+  // ends under the picker (the last Activity finished: nobody can answer), or
+  // when no picked document could be read.
+  int platform_file_dialog(void* native_handle, int save, const neui_file_dialog_t* desc,
+                           neui_file_path_cb cb, void* userdata)
+  {
+    auto* f = static_cast<AndroidFrame*>(native_handle);
+    if (!f || !g_files || g_ending || g_quit || !pending_docs().empty()) return -1;
+    if (!save && desc && (desc->flags & NEUI_FD_DIRECTORY)) return -1;
+    JNIEnv* e = env();
+    if (!e || cache_dir().empty()) return -1;
+    // A nested loop begins: an in-app drag ends, and its LEAVE is client code
+    // that may close the owner - looked up again by id (gone: no dialog, -1).
+    // Then what is in flight on the owner ends (as for a message box).
+    const int owner_id = f->id;
+    drag_yield_to_nested_loop();
+    if (!(f = find_frame(owner_id))) return -1;
+    reset_input(f);
+    if (!(f = find_frame(owner_id))) return -1;
+
+    const std::vector<std::string> mimes = save ? std::vector<std::string>()
+                                                : neui_detail::android_filter_mimes(desc);
+    const std::string title = save ? neui_detail::android_save_title(desc) : std::string();
+    const std::string save_mime = save ? neui_detail::android_save_mime(title) : std::string();
+    const bool multiple = !save && desc && (desc->flags & NEUI_FD_MULTISELECT);
+    // EXTRA_INITIAL_URI takes a document URI; a file system path means
+    // nothing to the picker.
+    const std::string initial = desc && desc->initial_dir && !std::strncmp(desc->initial_dir, "content://", 10)
+                                  ? std::string(desc->initial_dir) : std::string();
+    std::vector<const char*> mv;
+    for (auto& m : mimes) mv.push_back(m.c_str());
+    jobjectArray jm = string_array(e, mv.data(), static_cast<int>(mv.size()));
+    jstring jt = neui_hwui_backend::new_jstring(e, title.c_str());
+    if (jni_failed(e)) jt = nullptr;
+    jstring js = neui_hwui_backend::new_jstring(e, save_mime.c_str());
+    if (jni_failed(e)) js = nullptr;
+    jstring ji = initial.empty() ? nullptr : neui_hwui_backend::new_jstring(e, initial.c_str());
+    if (jni_failed(e)) ji = nullptr;
+    const int token = g_next_doc_token++;
+    PendingDoc doc;
+    pending_docs()[token] = &doc;
+    bool asked = false;
+    if (jm) {
+      const jboolean ok = e->CallStaticBooleanMethod(g_files, m_files_request, static_cast<jint>(token),
+                                                     save ? JNI_TRUE : JNI_FALSE, jm, jt, js,
+                                                     multiple ? JNI_TRUE : JNI_FALSE, ji);
+      asked = !jni_failed(e) && ok == JNI_TRUE;
+    }
+    if (ji) e->DeleteLocalRef(ji);
+    if (js) e->DeleteLocalRef(js);
+    if (jt) e->DeleteLocalRef(jt);
+    if (jm) e->DeleteLocalRef(jm);
+    if (!asked) {
+      pending_docs().erase(token);
+      return -1;
+    }
+    // The owner's input is blocked while the picker is up (frame_blocked);
+    // by id afterwards: a handler running in the loop may close it.
+    ++f->boxes_open;
+    ++g_loop_depth;
+    while (doc.waiting && !g_quit && !g_ending) loop_turn(-1, &doc.waiting);
+    --g_loop_depth;
+    pending_docs().erase(token);
+    wake();   // records this loop left are the outer loop's
+    if (AndroidFrame* g = find_frame(owner_id))
+      if (g->boxes_open > 0) --g->boxes_open;
+    if (doc.waiting) {
+      // Nobody can answer any more (the app is quitting, the last Activity
+      // finished): the picker goes.
+      if (JNIEnv* e2 = env()) {
+        e2->CallStaticVoidMethod(g_files, m_files_cancel, static_cast<jint>(token));
+        jni_failed(e2);
+      }
+      return 0;
+    }
+    if (doc.outcome < 0) return -1;   // no picker on this device
+    if (doc.outcome == 0) return 0;
+
+    int n = 0;
+    for (const std::string& uri : neui_detail::android_split_lines(doc.uris)) {
+      if (save && n == 1) break;
+      const std::string dir = neui_detail::android_doc_dir(cache_dir(), ++g_doc_seq);
+      if (!make_dirs(dir)) {
+        __android_log_print(ANDROID_LOG_WARN, k_tag, "cannot create %s", dir.c_str());
+        continue;
+      }
+      const std::string leaf = neui_detail::android_doc_leaf(call_string(g_files, m_files_name, uri),
+                                                             save ? title : std::string("document"));
+      const std::string path = neui_detail::path_join(dir, leaf);
+      if (!save && copy_from_document(uri, path) < 0) {
+        __android_log_print(ANDROID_LOG_WARN, k_tag, "the picked document could not be read");
+        std::remove(path.c_str());
+        continue;
+      }
+      neui_detail::android_link_document(path, uri);
+      watch_document(path);
+      ++n;
+      if (cb) cb(userdata, path.c_str());   // client code
+    }
+    return n;
+  }
+
+  // ---- NEUI_API_ANDROID (Stage 7) -----------------------------------------------------
+
+  void* platform_android_api()
+  {
+    platform_init();   // the seams
+    return &neui_detail::k_android_api;
+  }
+
+  void platform_android_session_shutdown(uint32_t session_id)
+  {
+    neui_detail::android_session_shutdown(session_id);
+  }
 
 } // namespace xpl_host

@@ -44,6 +44,8 @@ public final class NeuiBridge {
   static final int EV_START = 11;        // visible again (onStart)
   static final int EV_MSGBOX = 12;       // frame = the box's token, a = the NEUI_ID_* pressed (0 = none)
   static final int EV_IME_INSET = 13;    // a = the soft keyboard's height over the window, px (0 = none)
+  static final int EV_DOC = 14;          // frame = the picker's token, a = 1 picked / 0 cancelled / -1 no picker, text = URIs
+  static final int EV_ROTATION = 15;     // a = Display.getRotation(), b, c = the display's size in px at that rotation
   // Input, through nativePostInput (frame = the target's frame id; x, y in px
   // of the surface; t = the event's own time, SystemClock.uptimeMillis base).
   static final int EV_TOUCH = 20;        // i0 action, i1 pointer id, i2 tool, i3 buttons, i4 meta, i5 new stream
@@ -51,6 +53,7 @@ public final class NeuiBridge {
   static final int EV_HOVER = 22;        // i0 action, i3 buttons, i4 meta
   static final int EV_SCROLL = 23;       // c = AXIS_VSCROLL, d = AXIS_HSCROLL, i3 buttons, i4 meta
   static final int EV_KEY = 24;          // i0 action, i1 key code, i2 repeat, i3 unicode, i4 meta
+  static final int EV_DND = 25;          // a drag from another app (NeuiDnd), through nativePostDnd
 
   // Registered by android_main.cpp's JNI_OnLoad.
   static native void nativeStart(String[] args, android.content.res.AssetManager assets);
@@ -79,6 +82,15 @@ public final class NeuiBridge {
    * typed, or the code points deleted before / after), for an edit the neui
    * side finds stale. Converted to UTF-8 and queued.
    */
+  /** A record with a text payload (EV_DOC): frame, a, text (may be null). */
+  static native void nativePostText(int type, int frame, int a, String text);
+  /**
+   * A drag event for `frame` (NeuiDnd: kind ENTER / LOCATION / EXIT / DROP /
+   * ENDED, view px, the drop's permission id); the lists are one entry per
+   * line, any may be null.
+   */
+  static native void nativePostDnd(int frame, int kind, float x, float y, int dropId, String mimes,
+                                   String text, String html, String uris);
   static native void nativePostIme(int frame, int widget, int epoch, int kind, String text,
                                    int a, int c, int compStart, int compEnd,
                                    int rel, String relText, int relBefore, int relAfter);
@@ -102,6 +114,15 @@ public final class NeuiBridge {
 
   static void post(int type, int frame, float a, float b, float c, float d) {
     if (started) nativePost(type, frame, a, b, c, d);
+  }
+
+  static void postText(int type, int frame, int a, String text) {
+    if (started) nativePostText(type, frame, a, text);
+  }
+
+  static void postDnd(int frame, int kind, float x, float y, int dropId, String mimes, String text,
+                      String html, String uris) {
+    if (started) nativePostDnd(frame, kind, x, y, dropId, mimes, text, html, uris);
   }
 
   static void postIme(int frame, int widget, int epoch, int kind, String text, int a, int c,
@@ -193,6 +214,37 @@ public final class NeuiBridge {
       if (a != null) a.setPointerIconType(type);
       NeuiDialogs.setPointerIconType(type);
     });
+  }
+
+  // ---- NEUI_API_ANDROID: window state (neui thread -> UI thread) -----------------
+  //
+  // Process-wide, kept here (not on an instance) and applied to every instance,
+  // also to one the system makes later (NeuiActivity.applyWindowState).
+
+  /** FLAG_KEEP_SCREEN_ON on the Activity's window. */
+  static volatile boolean keepScreenOn;
+  /** ActivityInfo.SCREEN_ORIENTATION_* (-1 = unspecified). */
+  static volatile int requestedOrientation = -1;
+  /** The status and navigation bars hidden (immersive). */
+  static volatile boolean barsHidden;
+
+  static void setKeepScreenOn(boolean on) {
+    keepScreenOn = on;
+    ui.post(() -> { for (NeuiActivity a : NeuiActivity.instances) a.applyWindowState(); });
+  }
+
+  static void setRequestedOrientation(int o) {
+    requestedOrientation = o;
+    ui.post(() -> { for (NeuiActivity a : NeuiActivity.instances) a.applyWindowState(); });
+  }
+
+  static void setBarsHidden(boolean hidden) {
+    barsHidden = hidden;
+    ui.post(() -> { for (NeuiActivity a : NeuiActivity.instances) a.applyWindowState(); });
+  }
+
+  static int sdkInt() {
+    return android.os.Build.VERSION.SDK_INT;
   }
 
   static void setTitle(String title) {

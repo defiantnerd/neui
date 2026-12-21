@@ -49,6 +49,8 @@ public final class NeuiSurfaceView extends SurfaceView implements SurfaceHolder.
   /** The soft keyboard's height over this view, px (the Activity's view only). */
   int imeBottom;
   boolean pans;   // the Activity's view: pans to keep the caret visible
+  /** The newest pointer position over this view, px (an in-app drag's preview starts there). */
+  float lastX, lastY;
   private int shadeTop;   // the status bar's height, px, as last read
 
   public NeuiSurfaceView(Context context, NeuiSurfaceTarget target) {
@@ -240,6 +242,9 @@ public final class NeuiSurfaceView extends SurfaceView implements SurfaceHolder.
   @Override public boolean onTouchEvent(MotionEvent e) {
     final int frame = target.frameId;
     final int action = e.getActionMasked();
+    lastX = e.getX();
+    lastY = e.getY();
+    NeuiDnd.movePreview(this, lastX, lastY);   // an in-app drag's preview follows the pointer
     if (isMouse(e, e.getActionIndex())) {
       postMouse(NeuiBridge.EV_MOUSE, frame, e, action, 0);
       return true;
@@ -277,6 +282,14 @@ public final class NeuiSurfaceView extends SurfaceView implements SurfaceHolder.
         break;
     }
     return true;
+  }
+
+  /**
+   * A drag from another app (or the system) over this view: the frame's drop
+   * target hears of it (NeuiDnd), while the frame is one.
+   */
+  @Override public boolean onDragEvent(android.view.DragEvent e) {
+    return NeuiDnd.onDragEvent(this, e);
   }
 
   /** A mouse (or a stylus / trackpad) moving with no button down. */

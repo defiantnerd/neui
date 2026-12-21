@@ -19,7 +19,9 @@
 # uninstalled, except an installed copy signed with another key, which is
 # replaced - see below). The settings a harness changes - accelerometer_rotation,
 # user_rotation, font_scale, the display density, the night mode, the display-cutout emulation
-# overlay and the input method (the text harness selects a scripted one) -
+# overlay, the input method (the text harness selects a scripted one) and the
+# full-screen notice's remembered "Got it" (immersive_mode_confirmations), and
+# the Stage 7 peer app's SYSTEM_ALERT_WINDOW app-op (its overlay is removed) -
 # are snapshotted here and put back on every exit, also when the
 # runner crashed or this script is interrupted (the harnesses restore them
 # themselves too, but an in-process `finally` does not survive a native crash).
@@ -79,6 +81,17 @@ if [ "$(secure default_input_method)" = "$test_ime" ]; then
 fi
 ime_default=$(secure default_input_method)
 ime_enabled=$(secure enabled_input_methods)
+# The system's one-time full-screen notice remembers "Got it" per app here
+# (the Stage 7 harness hides the system bars and presses it).
+immersive=$(secure immersive_mode_confirmations)
+# The Stage 7 harness lets its peer app draw an overlay (appops) and puts it
+# back; a crash would leave the grant - and the overlay window - behind.
+peer=org.neui.tests.peer
+peer_op() {
+  adb shell appops get "$peer" SYSTEM_ALERT_WINDOW </dev/null 2>/dev/null | tr -d '\r' \
+    | sed -n 's/^SYSTEM_ALERT_WINDOW: *\([a-z_]*\).*/\1/p' | head -n 1
+}
+peer_mode=$(peer_op)
 # The display density override, if any ("Override density: N"; none = the
 # physical one). The repaint harness changes it.
 density_override() {
@@ -123,6 +136,21 @@ restore() {
   if [ -n "$ime_default" ] && [ "$ime_default" != null ] && [ "$(secure default_input_method)" != "$ime_default" ]; then
     adb shell ime set "$ime_default" </dev/null >/dev/null 2>&1
   fi
+  if [ "$(secure immersive_mode_confirmations)" != "$immersive" ]; then
+    if [ -n "$immersive" ] && [ "$immersive" != null ]; then
+      adb shell "settings put secure immersive_mode_confirmations $(quote_dev "$immersive")" </dev/null >/dev/null 2>&1
+    else
+      adb shell settings delete secure immersive_mode_confirmations </dev/null >/dev/null 2>&1
+    fi
+  fi
+  local pm
+  pm=$(peer_op)
+  if [ -n "$pm" ] && [ "$pm" != "${peer_mode:-default}" ]; then
+    adb shell appops set "$peer" SYSTEM_ALERT_WINDOW "${peer_mode:-default}" </dev/null >/dev/null 2>&1
+  fi
+  # Its overlay window (and its provider's process) go with it.
+  adb shell pm path "$peer" </dev/null 2>/dev/null | grep -q package: \
+    && adb shell am force-stop "$peer" </dev/null >/dev/null 2>&1
   if [ -n "$ime_enabled" ] && [ "$ime_enabled" != null ] && [ "$(secure enabled_input_methods)" != "$ime_enabled" ]; then
     # One quoted word for the device's shell: the list holds ';' (subtypes).
     adb shell "settings put secure enabled_input_methods $(quote_dev "$ime_enabled")" </dev/null >/dev/null 2>&1

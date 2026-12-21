@@ -57,6 +57,7 @@ add_executable(neui_tests
   test_dialog_android.cpp
   test_ime_android.cpp
   test_patch_pool_android.cpp
+  test_android_api.cpp
   test_touch_gesture.cpp
   # mujson lives in the core lib, but the suite links no library, so its TU is
   # compiled directly into the test executable (same pattern as the *.cpp above).
@@ -673,6 +674,45 @@ if(ANDROID)
     # It turns the screen, switches the input method and leaves the app:
     # never alongside another test that looks at the screen.
     set_tests_properties(neui_android_text PROPERTIES RUN_SERIAL ON TIMEOUT 420)
+  endif()
+
+  # The Stage 7 harness: a test-only client using NEUI_API_ANDROID, the file
+  # dialogs and drag and drop (tests/android/app_client.cpp), an Instrumentation
+  # that drives it and asks Android (AppHarness.java), and another app with a
+  # document provider and a drag source (PeerManifest.xml.in). The keyboard
+  # check borrows the text harness's scripted input method, so that APK is
+  # installed too. The session ending under an open picker ends the process:
+  # a script (files_end.sh).
+  add_library(neui_app_client SHARED android/app_client.cpp)
+  target_link_libraries(neui_app_client PRIVATE neui neui-xplhost log)
+  target_link_options(neui_app_client PRIVATE "-Wl,-u,JNI_OnLoad")
+  neui_android_apk(neui_app_client LIBRARY neui_app_client PACKAGE org.neui.tests.app_client)
+  neui_android_apk(neui_app_harness NO_GLUE
+    PACKAGE org.neui.tests.app_harness
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/AppHarnessManifest.xml.in"
+    JAVA_SOURCES android/java/org/neui/test/AppHarness.java)
+  neui_android_apk(neui_test_peer NO_GLUE
+    PACKAGE org.neui.tests.peer
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/PeerManifest.xml.in"
+    JAVA_SOURCES android/java/org/neui/test/peer/PeerDocs.java
+                 android/java/org/neui/test/peer/PeerDragActivity.java)
+  if(CMAKE_HOST_UNIX)
+    add_test(NAME neui_android_app
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
+                     org.neui.tests.app_harness/org.neui.test.AppHarness
+                     "${CMAKE_BINARY_DIR}/apk/neui_app_client/neui_app_client.apk"
+                     "${CMAKE_BINARY_DIR}/apk/neui_app_harness/neui_app_harness.apk"
+                     "${CMAKE_BINARY_DIR}/apk/neui_test_peer/neui_test_peer.apk"
+                     "${CMAKE_BINARY_DIR}/apk/neui_text_harness/neui_text_harness.apk")
+    # It turns the screen, switches the input method, opens the system's
+    # document picker and drags across apps: never alongside another test that
+    # looks at the screen.
+    set_tests_properties(neui_android_app PROPERTIES RUN_SERIAL ON TIMEOUT 420)
+    add_test(NAME neui_android_files_end
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/files_end.sh"
+                     "${CMAKE_BINARY_DIR}/apk/neui_app_client/neui_app_client.apk"
+                     "${CMAKE_BINARY_DIR}/apk/neui_test_peer/neui_test_peer.apk")
+    set_tests_properties(neui_android_files_end PROPERTIES RUN_SERIAL ON TIMEOUT 180)
   endif()
 
   # The partial-repaint harness (Stage 6): a test-only client whose widgets
