@@ -834,7 +834,10 @@ public final class TextHarness extends Instrumentation {
     check(waitLog("DIALOG open", 4000) != null, "the '~' KEYCHAR opens a modal dialog from its handler");
     Rect fr = waitWindow("neui-text-dlg", 4000);
     if (fr == null) { check(false, "the dialog's window"); return; }
-    SystemClock.sleep(400);
+    // The keyboard can come back for the main window's field while the dialog
+    // opens, and the window manager then moves the dialog: tap where it is
+    // once it stays put.
+    fr = settledWindow("neui-text-dlg", fr);
     tapAt(dialogPoint(fr, DOK[0] + DOK[2] / 2f, DOK[1] + DOK[3] / 2f));
     check(waitLog("DIALOG shown returned", 4000) != null, "the dialog closes");
     check(textIs("in", "m~", 3000), "the '~' goes in after the nested loop");
@@ -933,9 +936,34 @@ public final class TextHarness extends Instrumentation {
     waitRestart();
     ime("commit", "t", 1, 0);
     check(textIs("tin", "t", 3000), "typing into it");
-    // OK, at the dialog's top, where the view is now.
-    tapAt(new float[] { loc[0] + (10 + 50) * density, loc[1] + (10 + 20) * density });
+    // OK, at the dialog's top, where the view is now - unless the pan put it
+    // above the display (API 29: view top -84 px) or under the status bar
+    // (a 49 dp one: OK's centre at 121 px): then the keyboard goes first and
+    // the window pans back.
+    float okY = loc[1] + (10 + 20) * density;
+    if (okY < statusBarPx()) {
+      say("tall dialog: OK at y " + okY + " is not on the touchable screen with the keyboard up: hiding the keyboard");
+      ime("hide", null, 0, 0);
+      check(waitFor(() -> !imeVisible(), 4000), "the keyboard goes");
+      SystemClock.sleep(800);
+      runOnMainSync(() -> { SurfaceView sv = dialogView(); if (sv != null) sv.getLocationOnScreen(loc); });
+      okY = loc[1] + (10 + 20) * density;
+    }
+    tapAt(new float[] { loc[0] + (10 + 50) * density, okY });
     check(waitLog("TALL shown returned", 4000) != null, "OK closes it");
+  }
+
+  // The window's frame once two reads 300 ms apart agree (at most 3 s).
+  private Rect settledWindow(String title, Rect fr) {
+    long end = SystemClock.uptimeMillis() + 3000;
+    while (SystemClock.uptimeMillis() < end) {
+      SystemClock.sleep(300);
+      Rect now = waitWindow(title, 1000);
+      if (now == null) return fr;
+      if (now.equals(fr)) return now;
+      fr = now;
+    }
+    return fr;
   }
 
   private boolean shadeVisible() {
@@ -1110,6 +1138,20 @@ public final class TextHarness extends Instrumentation {
   }
 
   // ---- Android's answers ------------------------------------------------------------
+
+  // The bottom of the status bar (or of the cutout) in screen px: a tap above
+  // it reaches the status bar, not the app.
+  @SuppressWarnings("deprecation")
+  private int statusBarPx() {
+    final int[] top = { 0 };
+    runOnMainSync(() -> {
+      WindowInsets wi = activity.getWindow().getDecorView().getRootWindowInsets();
+      if (wi == null) return;
+      top[0] = wi.getSystemWindowInsetTop();
+      if (wi.getDisplayCutout() != null) top[0] = Math.max(top[0], wi.getDisplayCutout().getSafeInsetTop());
+    });
+    return top[0];
+  }
 
   private boolean imeVisible() {
     if (Build.VERSION.SDK_INT < 30) return sh("dumpsys input_method").contains("mInputShown=true");
@@ -1398,7 +1440,8 @@ public final class TextHarness extends Instrumentation {
 
   // ---- Window manager ---------------------------------------------------------------
 
-  private static final Pattern FRAME = Pattern.compile(" frame=\\[(-?\\d+),(-?\\d+)\\]\\[(-?\\d+),(-?\\d+)\\]");
+  // A window's frame: "frame=[l,t][r,b]", "mFrame=" on Android 10.
+  private static final Pattern FRAME = Pattern.compile(" (?:mF|f)rame=\\[(-?\\d+),(-?\\d+)\\]\\[(-?\\d+),(-?\\d+)\\]");
 
   // The `dumpsys window windows` block of the window titled `title`, "" if none.
   private String windowBlock(String title) {
@@ -1670,7 +1713,15 @@ public final class TextHarness extends Instrumentation {
     try { return shell(cmd); } catch (Exception e) { return ""; }
   }
 
+  // `logcat -c` is no barrier on every release: Android 10's logd keeps the
+  // last few seconds of the buffer through it. So a clear also notes the time,
+  // and every `logcat -d` after it asks only for the lines logged since then
+  // (`-t <epoch seconds>`, read on the device's clock like the log's own).
+  private volatile String logSince = "";
+
   private String shell(String cmd) throws Exception {
+    if (cmd.startsWith("logcat -d ")) cmd = "logcat -d " + logSince + cmd.substring(10);
+    final boolean clear = cmd.equals("logcat -c");
     ParcelFileDescriptor pfd = getUiAutomation().executeShellCommand(cmd);
     StringBuilder sb = new StringBuilder();
     try (BufferedReader r = new BufferedReader(new InputStreamReader(
@@ -1679,6 +1730,10 @@ public final class TextHarness extends Instrumentation {
       while ((line = r.readLine()) != null) sb.append(line).append('\n');
     } finally {
       pfd.close();
+    }
+    if (clear) {
+      long now = System.currentTimeMillis();
+      logSince = String.format(java.util.Locale.ROOT, "-t %d.%03d ", now / 1000, now % 1000);
     }
     return sb.toString();
   }

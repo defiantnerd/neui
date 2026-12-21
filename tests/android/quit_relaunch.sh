@@ -24,6 +24,14 @@ pkg=org.neui.tests.quit_client
 comp=$pkg/org.neui.NeuiActivity
 
 command -v adb >/dev/null || { echo "${0##*/}: adb is not on PATH" >&2; exit 127; }
+# `logcat -c` is no barrier on every release: Android 10's logd keeps the last
+# few seconds of the buffer through it. So a clear also notes the device's
+# time, and every `logcat -d` after it asks only for the lines since then.
+since=
+clear_log() {
+  adb logcat -c </dev/null
+  since=$(adb shell date +%s.%3N </dev/null 2>/dev/null | tr -d '\r')
+}
 if ! log=$(adb install -r "$apk" </dev/null 2>&1); then
   if printf '%s\n' "$log" | grep -q INSTALL_FAILED_UPDATE_INCOMPATIBLE; then
     adb uninstall "$pkg" </dev/null >/dev/null 2>&1
@@ -39,7 +47,7 @@ pid_of() { adb shell pidof "$pkg" </dev/null 2>/dev/null | tr -d '\r'; }
 wait_log() {
   local pattern=$1 pid=$2 secs=$3 i=0
   while [ "$i" -lt $((secs * 10)) ]; do
-    if adb logcat -d -v brief -s neui-quit:I neui:I </dev/null 2>/dev/null | tr -d '\r' \
+    if adb logcat -d ${since:+-t "$since"} -v brief -s neui-quit:I neui:I </dev/null 2>/dev/null | tr -d '\r' \
          | grep -E "\(\s*${pid:-[0-9]+}\):.*$pattern" >/dev/null; then
       return 0
     fi
@@ -52,7 +60,7 @@ wait_log() {
 failed=0
 for gap in "${gaps[@]}"; do
   adb shell am force-stop "$pkg" </dev/null
-  adb logcat -c </dev/null
+  clear_log
   adb shell am start -n "$comp" --esa neui.args quit </dev/null >/dev/null
   first=""
   for _ in $(seq 1 50); do first=$(pid_of); [ -n "$first" ] && break; sleep 0.1; done
@@ -70,7 +78,7 @@ for gap in "${gaps[@]}"; do
     sleep 0.1
   done
   now=$(pid_of)
-  restarted=$(adb logcat -d -s neui:I </dev/null 2>/dev/null | grep -c "restarting the app")
+  restarted=$(adb logcat -d ${since:+-t "$since"} -s neui:I </dev/null 2>/dev/null | grep -c "restarting the app")
   if [ "$ok" = 1 ]; then
     echo "gap $gap: ok - process $first -> $now painted (restart path taken: $restarted)"
   else

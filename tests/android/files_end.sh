@@ -30,6 +30,14 @@ pkg=org.neui.tests.app_client
 comp=$pkg/org.neui.NeuiActivity
 
 command -v adb >/dev/null || { echo "${0##*/}: adb is not on PATH" >&2; exit 127; }
+# `logcat -c` is no barrier on every release: Android 10's logd keeps the last
+# few seconds of the buffer through it. So a clear also notes the device's
+# time, and every `logcat -d` after it asks only for the lines since then.
+since=
+clear_log() {
+  adb logcat -c </dev/null
+  since=$(adb shell date +%s.%3N </dev/null 2>/dev/null | tr -d '\r')
+}
 for apk in "$1" "$2"; do
   if ! log=$(adb install -r "$apk" </dev/null 2>&1); then
     if printf '%s\n' "$log" | grep -q INSTALL_FAILED_UPDATE_INCOMPATIBLE; then
@@ -44,7 +52,7 @@ for apk in "$1" "$2"; do
 done
 
 pid_of() { adb shell pidof "$pkg" </dev/null 2>/dev/null | tr -d '\r'; }
-logs() { adb logcat -d -v raw -s neui-ev:I neui:I </dev/null 2>/dev/null | tr -d '\r'; }
+logs() { adb logcat -d ${since:+-t "$since"} -v raw -s neui-ev:I neui:I </dev/null 2>/dev/null | tr -d '\r'; }
 wait_log() {   # pattern, seconds
   local i=0
   while [ "$i" -lt $(($2 * 10)) ]; do
@@ -63,6 +71,13 @@ wait_focus() {   # substring, seconds
   done
   return 1
 }
+# The stack (Android 10) or root task (later) that holds the app's task:
+# `am stack remove` takes that id, and on Android 10 it is not the task's.
+stack_id() {
+  adb shell am stack list </dev/null 2>/dev/null | tr -d '\r' | awk -v p=" $pkg/" '
+    /^(Stack|RootTask) id=/ { s = $2; sub(/^id=/, "", s) }
+    /taskId=[0-9]*: / && index($0, p) { print s; exit }'
+}
 task_id() {
   adb shell am stack list </dev/null 2>/dev/null | tr -d '\r' \
     | sed -n "s/.*taskId=\([0-9]*\): $pkg\/.*/\1/p" | head -n 1
@@ -80,7 +95,7 @@ px() { awk -v v="$1" -v s="$scale" 'BEGIN {printf "%d", v * s + 0.5}'; }
 open_picker() {   # name
   adb shell am force-stop "$pkg" </dev/null
   adb shell "am broadcast -n 'org.neui.tests.peer/org.neui.test.peer.PeerDocs\$Reset'" </dev/null >/dev/null 2>&1
-  adb logcat -c </dev/null
+  clear_log
   adb shell am start -n "$comp" </dev/null >/dev/null
   if ! wait_log '^SHOWN$' 10 || ! wait_log '^CLIENT win ' 5; then
     check 1 "$1: the client showed its frame"
@@ -96,7 +111,7 @@ open_picker() {   # name
 }
 
 no_crash() {   # name, pid
-  adb logcat -d </dev/null 2>/dev/null | tr -d '\r' | grep -E "Fatal signal|FATAL EXCEPTION|has leaked window" >/dev/null
+  adb logcat -d ${since:+-t "$since"} </dev/null 2>/dev/null | tr -d '\r' | grep -E "Fatal signal|FATAL EXCEPTION|has leaked window" >/dev/null
   [ $? -ne 0 ]; check $? "$1: no fatal signal, exception or leaked window (process $2)"
 }
 
@@ -108,7 +123,7 @@ if open_picker "task removed"; then
   adb shell am stack list </dev/null 2>/dev/null | tr -d '\r' | grep -A3 "taskId=$tid:" | grep -q documentsui
   in_task=$?
   echo "note: the picker is $( [ $in_task = 0 ] && echo in || echo not in ) the app's task"
-  adb shell am stack remove "$tid" </dev/null >/dev/null 2>&1
+  adb shell am stack remove "$(stack_id)" </dev/null >/dev/null 2>&1
   wait_log '^OPEN -> 0$' 8;         check $? "task removed: open_file returns 0"
   wait_log '^RUN RETURNED' 5;       check $? "task removed: run() returned"
   wait_log 'main\(\) returned 0' 5; check $? "task removed: main() returned 0"
@@ -137,7 +152,7 @@ if open_picker "process killed"; then
   adb shell rm -f /sdcard/neui-files-end.xml </dev/null >/dev/null 2>&1
   if [ -n "$b" ]; then
     read -r l t r bt <<<"$b"
-    adb logcat -c </dev/null
+    clear_log
     adb shell input tap $(((l + r) / 2)) $(((t + bt) / 2)) </dev/null
     wait_log '^SHOWN$' 10; check $? "process killed: a new process comes up with the frame after the pick"
     newpid=$(pid_of)

@@ -755,7 +755,20 @@ if(ANDROID)
   add_library(neui_repaint_client SHARED android/repaint_client.cpp)
   target_link_libraries(neui_repaint_client PRIVATE neui neui-xplhost log)
   target_link_options(neui_repaint_client PRIVATE "-Wl,-u,JNI_OnLoad")
-  neui_android_apk(neui_repaint_client LIBRARY neui_repaint_client PACKAGE org.neui.tests.repaint_client)
+  # The harness runs in this client's process and keeps several surface-sized
+  # bitmaps (10 MB each at 1080x2400): the default manifest plus largeHeap, or
+  # an image with a 16 MB growth limit (CI's API 29 x86_64 one) throws
+  # OutOfMemoryError at the first comparison.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NEUI_ANDROID_DEFAULT_MANIFEST}")
+  file(READ "${NEUI_ANDROID_DEFAULT_MANIFEST}" _neui_repaint_manifest)
+  string(REPLACE "android:hasCode=\"true\"" "android:hasCode=\"true\"\n               android:largeHeap=\"true\""
+         _neui_repaint_manifest "${_neui_repaint_manifest}")
+  if(NOT _neui_repaint_manifest MATCHES "largeHeap")
+    message(FATAL_ERROR "the repaint client's manifest: no android:hasCode attribute to put largeHeap after")
+  endif()
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/RepaintClientManifest.xml.in" "${_neui_repaint_manifest}")
+  neui_android_apk(neui_repaint_client LIBRARY neui_repaint_client PACKAGE org.neui.tests.repaint_client
+    MANIFEST "${CMAKE_CURRENT_BINARY_DIR}/RepaintClientManifest.xml.in")
   neui_android_apk(neui_repaint_harness NO_GLUE
     PACKAGE org.neui.tests.repaint_harness
     MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/RepaintHarnessManifest.xml.in"

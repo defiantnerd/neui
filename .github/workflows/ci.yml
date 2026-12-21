@@ -214,8 +214,8 @@ jobs:
   # every stage was verified on locally. The NDK, the build-tools and the
   # platform are pinned to the ones the port was built with; the runner's SDK
   # preinstalls others, so they are installed when missing.
-  # NEVER RUN YET: what only a real run can tell is listed in
-  # plans/android-host.md ("Stage 9 results", CI).
+  # What the first run found, and what the next one has to confirm, is in
+  # plans/android-host.md ("Stage 9 results", "First CI run").
   android:
     name: Android (NDK · x86_64 emulator, API ${{ matrix.api }})
     runs-on: ubuntu-latest

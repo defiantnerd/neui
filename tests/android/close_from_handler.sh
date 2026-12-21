@@ -23,6 +23,14 @@ pkg=org.neui.tests.input_client
 comp=$pkg/org.neui.NeuiActivity
 
 command -v adb >/dev/null || { echo "${0##*/}: adb is not on PATH" >&2; exit 127; }
+# `logcat -c` is no barrier on every release: Android 10's logd keeps the last
+# few seconds of the buffer through it. So a clear also notes the device's
+# time, and every `logcat -d` after it asks only for the lines since then.
+since=
+clear_log() {
+  adb logcat -c </dev/null
+  since=$(adb shell date +%s.%3N </dev/null 2>/dev/null | tr -d '\r')
+}
 if ! log=$(adb install -r "$apk" </dev/null 2>&1); then
   if printf '%s\n' "$log" | grep -q INSTALL_FAILED_UPDATE_INCOMPATIBLE; then
     adb uninstall "$pkg" </dev/null >/dev/null 2>&1
@@ -34,7 +42,7 @@ if ! log=$(adb install -r "$apk" </dev/null 2>&1); then
 fi
 
 pid_of() { adb shell pidof "$pkg" </dev/null 2>/dev/null | tr -d '\r'; }
-logs() { adb logcat -d -v raw -s neui-ev:I neui:I </dev/null 2>/dev/null | tr -d '\r'; }
+logs() { adb logcat -d ${since:+-t "$since"} -v raw -s neui-ev:I neui:I </dev/null 2>/dev/null | tr -d '\r'; }
 wait_log() {   # pattern, seconds
   local i=0
   while [ "$i" -lt $(($2 * 10)) ]; do
@@ -57,7 +65,7 @@ run_case() {   # name, client argument, source ("" = touchscreen, "mouse"), taps
   local name=$1 arg=$2 src=$3
   shift 3
   adb shell am force-stop "$pkg" </dev/null
-  adb logcat -c </dev/null
+  clear_log
   adb shell am start -n "$comp" --esa neui.args "$arg" </dev/null >/dev/null
   if ! wait_log '^SHOWN' 10 || ! wait_log '^CLIENT ' 5; then
     check 1 "$name: the client showed its frame"
@@ -78,7 +86,7 @@ run_case() {   # name, client argument, source ("" = touchscreen, "mouse"), taps
   local gone=1
   for _ in $(seq 1 50); do [ -z "$(pid_of)" ] && { gone=0; break; }; sleep 0.1; done
   check $gone "$name: the process exited"
-  adb logcat -d </dev/null 2>/dev/null | tr -d '\r' | grep -E "Fatal signal|>>> $pkg <<<" >/dev/null
+  adb logcat -d ${since:+-t "$since"} </dev/null 2>/dev/null | tr -d '\r' | grep -E "Fatal signal|>>> $pkg <<<" >/dev/null
   [ $? -ne 0 ]; check $? "$name: no fatal signal in process $pid"
 }
 

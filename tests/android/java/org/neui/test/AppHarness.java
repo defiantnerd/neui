@@ -152,6 +152,10 @@ public final class AppHarness extends Instrumentation {
     activity = startActivitySync(launch);
     waitForIdleSync();
     density = activity.getResources().getDisplayMetrics().density;
+    // A touch stream an earlier run left down (a client gone mid-drag) makes
+    // the dispatcher refuse every injected DOWN: cancel it. Refused,
+    // harmlessly, when there is none.
+    getUiAutomation().injectInputEvent(cancelEvent(SystemClock.uptimeMillis()), true);
     check(waitLog("SHOWN", 8000) != null, "the client showed its frame");
     // The client origin once the insets are known (a CLIENT line from a RESIZE).
     String client = waitLogMatching("CLIENT win ", l -> { int[] c = ints(l, 2); return c != null && c[1] > 0; }, 5000);
@@ -268,6 +272,7 @@ public final class AppHarness extends Instrumentation {
     check(env != null && (ints(env, 1)[0] & 2) != 0,
           "orientation: ENVIRONMENT_CHANGED with ORIENTATION, orientation() = LANDSCAPE (" + env + ")");
     SystemClock.sleep(800);
+    takeClientOrigin(l -> true);   // the turn can move it (see takeClientOrigin)
     clearLog();
     tapAt(center(ANY));
     o = waitLog("ORIENT ", 3000);
@@ -277,6 +282,8 @@ public final class AppHarness extends Instrumentation {
     check(waitFor(() -> rotation() == 0, 5000), "orientation: the display is back at ROTATION_0 (frozen there)");
     env = waitLogMatching("ENV ", l -> l.contains("orient=1"), 5000);
     check(env != null, "orientation: ENVIRONMENT_CHANGED back to PORTRAIT (" + env + ")");
+    waitLogMatching("CLIENT win ", l -> { int[] v = ints(l, 2); return v != null && v[2] < v[3]; }, 3000);
+    takeClientOrigin(l -> { int[] v = ints(l, 2); return v != null && v[2] < v[3]; });
     SystemClock.sleep(600);
     // A turn by 180 degrees changes no size: only the event says so.
     clearLog();
@@ -316,6 +323,19 @@ public final class AppHarness extends Instrumentation {
     waitFor(() -> focusedWindow().contains("NeuiActivity"), 3000);
   }
 
+  // The client origin from the client's last CLIENT line that `p` accepts. A
+  // turn can move it: an image whose status bar hides in landscape has it at
+  // the menubar band (24 dp) there, below the status bar in portrait.
+  private void takeClientOrigin(LinePred p) {
+    String last = null;
+    for (String l : events()) if (l.startsWith("CLIENT win ") && p.ok(l)) last = l;
+    int[] v = last != null ? ints(last, 2) : null;
+    if (v == null) return;
+    if (v[0] != clientX || v[1] != clientY) say("client origin now " + v[0] + "," + v[1] + " dp");
+    clientX = v[0];
+    clientY = v[1];
+  }
+
   // The client origin as the client last reported it (a RESIZE moves it).
   private boolean newClientY(int want) {
     String l = waitLogMatching("CLIENT win ", c -> { int[] v = ints(c, 2); return v != null && v[1] == want; }, 3000);
@@ -334,9 +354,16 @@ public final class AppHarness extends Instrumentation {
     tapAt(center(BARS));
     check(waitLog("BARS 1", 3000) != null, "bars: system_bars_hidden = 1");
     check(waitFor(() -> Boolean.FALSE.equals(statusBarVisible()), 3000), "bars: the window's insets say the status bar is hidden");
-    String safe = waitLogMatching("METRICS SAFE", l -> { int[] v = ints(l, 2); return v != null && v[1] == 0; }, 3000);
-    check(safe != null, "bars: safe_area_insets' top is 0 with the bars hidden (" + safe + ")");
-    check(newClientY(0), "bars: the content moves up into the status bar's place (RESIZE, client origin 0)");
+    // A display cutout at the top stays when the bars hide (the pixel_6
+    // profile's API 36 image has one as tall as its status bar): the top
+    // inset falls to the cutout's, as Android itself reports it.
+    final int cut = cutoutTopDp();
+    String safe = waitLogMatching("METRICS SAFE", l -> { int[] v = ints(l, 2); return v != null && v[1] == cut; }, 3000);
+    check(safe != null, "bars: safe_area_insets' top is the cutout's " + cut + " dp with the bars hidden (" + safe + ")");
+    if (cut == top0)
+      check(clientYOnly(top0), "bars: the client origin stays below the cutout (" + top0 + " dp)");
+    else
+      check(newClientY(cut), "bars: the content moves up into the status bar's place (RESIZE, client origin " + cut + ")");
     dismissImmersiveNotice();
     SystemClock.sleep(500);
     clearLog();
@@ -345,8 +372,34 @@ public final class AppHarness extends Instrumentation {
     check(waitFor(() -> Boolean.TRUE.equals(statusBarVisible()), 3000), "bars: the status bar is visible again");
     safe = waitLogMatching("METRICS SAFE", l -> { int[] v = ints(l, 2); return v != null && v[1] == top0; }, 3000);
     check(safe != null, "bars: safe_area_insets' top is back to " + top0 + " (" + safe + ")");
-    check(newClientY(top0), "bars: the client origin is back below the status bar");
+    if (cut == top0)
+      check(clientYOnly(top0), "bars: the client origin is still below the status bar");
+    else
+      check(newClientY(top0), "bars: the client origin is back below the status bar");
     SystemClock.sleep(500);
+  }
+
+  // Android's own display cutout at the top of the Activity's window, in dp
+  // rounded up as neui rounds an inset; 0 without one.
+  private int cutoutTopDp() {
+    final int[] r = { 0 };
+    runOnMainSync(() -> {
+      WindowInsets wi = currentActivity().getWindow().getDecorView().getRootWindowInsets();
+      if (wi != null && wi.getDisplayCutout() != null)
+        r[0] = (int) Math.ceil(wi.getDisplayCutout().getSafeInsetTop() / density - 0.01f);
+    });
+    return r[0];
+  }
+
+  // No CLIENT line since the last clear puts the client origin anywhere but `y`.
+  private boolean clientYOnly(int y) {
+    SystemClock.sleep(500);
+    for (String l : events()) {
+      if (!l.startsWith("CLIENT win ")) continue;
+      int[] v = ints(l, 2);
+      if (v == null || v[1] != y) return false;
+    }
+    return clientY == y;
   }
 
   private int imeInsetDp() {
@@ -743,7 +796,9 @@ public final class AppHarness extends Instrumentation {
     AccessibilityNodeInfo txt = waitNode("notes.txt", true, 3000);
     if (txt != null) tapNode(txt);
     check(waitNode("2 selected", true, 3000) != null, "multiple: a tap adds the second");
-    AccessibilityNodeInfo sel = waitNode("Select", true, 3000);
+    // Case-blind: below API 30 the action's all-caps transformation reaches
+    // accessibility ("SELECT").
+    AccessibilityNodeInfo sel = waitNode("Select", false, 3000);
     check(sel != null, "multiple: the picker's Select button is found");
     if (sel == null) { back(); back(); waitLog("OPEN -> ", 3000); return; }
     tapNode(sel);
@@ -841,7 +896,7 @@ public final class AppHarness extends Instrumentation {
 
   private Rect windowFrame(String title) {
     java.util.regex.Matcher m = java.util.regex.Pattern
-        .compile(" frame=\\[(-?\\d+),(-?\\d+)\\]\\[(-?\\d+),(-?\\d+)\\]").matcher(windowBlock(title));
+        .compile(" (?:mF|f)rame=\\[(-?\\d+),(-?\\d+)\\]\\[(-?\\d+),(-?\\d+)\\]").matcher(windowBlock(title));
     if (!m.find()) return null;
     return new Rect(Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2)),
                     Integer.parseInt(m.group(3)), Integer.parseInt(m.group(4)));
@@ -1428,7 +1483,24 @@ public final class AppHarness extends Instrumentation {
     try { return shell(cmd); } catch (Exception e) { return ""; }
   }
 
+  private static MotionEvent cancelEvent(long t) {
+    MotionEvent.PointerProperties[] pp = { new MotionEvent.PointerProperties() };
+    pp[0].id = 0;
+    pp[0].toolType = MotionEvent.TOOL_TYPE_FINGER;
+    MotionEvent.PointerCoords[] pc = { new MotionEvent.PointerCoords() };
+    return MotionEvent.obtain(t, t, MotionEvent.ACTION_CANCEL, 1, pp, pc, 0, 0, 1f, 1f, 0, 0,
+                              InputDevice.SOURCE_TOUCHSCREEN, 0);
+  }
+
+  // `logcat -c` is no barrier on every release: Android 10's logd keeps the
+  // last few seconds of the buffer through it. So a clear also notes the time,
+  // and every `logcat -d` after it asks only for the lines logged since then
+  // (`-t <epoch seconds>`, read on the device's clock like the log's own).
+  private volatile String logSince = "";
+
   private String shell(String cmd) throws Exception {
+    if (cmd.startsWith("logcat -d ")) cmd = "logcat -d " + logSince + cmd.substring(10);
+    final boolean clear = cmd.equals("logcat -c");
     ParcelFileDescriptor pfd = getUiAutomation().executeShellCommand(cmd);
     StringBuilder sb = new StringBuilder();
     try (BufferedReader r = new BufferedReader(new InputStreamReader(
@@ -1437,6 +1509,10 @@ public final class AppHarness extends Instrumentation {
       while ((line = r.readLine()) != null) sb.append(line).append('\n');
     } finally {
       pfd.close();
+    }
+    if (clear) {
+      long now = System.currentTimeMillis();
+      logSince = String.format(java.util.Locale.ROOT, "-t %d.%03d ", now / 1000, now % 1000);
     }
     return sb.toString();
   }

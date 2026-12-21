@@ -23,6 +23,14 @@ pkg=org.neui.examples.neui_example
 comp=$pkg/org.neui.NeuiActivity
 
 command -v adb >/dev/null || { echo "${0##*/}: adb is not on PATH" >&2; exit 127; }
+# `logcat -c` is no barrier on every release: Android 10's logd keeps the last
+# few seconds of the buffer through it. So a clear also notes the device's
+# time, and every `logcat -d` after it asks only for the lines since then.
+since=
+clear_log() {
+  adb logcat -c </dev/null
+  since=$(adb shell date +%s.%3N </dev/null 2>/dev/null | tr -d '\r')
+}
 if ! log=$(adb install -r "$apk" </dev/null 2>&1); then
   if printf '%s\n' "$log" | grep -q INSTALL_FAILED_UPDATE_INCOMPATIBLE; then
     adb uninstall "$pkg" </dev/null >/dev/null 2>&1
@@ -36,11 +44,12 @@ fi
 pid_of() { adb shell pidof "$pkg" </dev/null 2>/dev/null | tr -d '\r'; }
 windows() { adb shell dumpsys window windows </dev/null 2>/dev/null | tr -d '\r'; }
 # The frame of the window titled $1 as "l t r b" (px), empty when it has none.
+# (`frame=[...]`, `mFrame=[...]` on Android 10.)
 window_frame() {
   windows | awk -v t=" $1}:" '
     /^  Window #/ { inwin = (substr($0, length($0) - length(t) + 1) == t) }
-    inwin && / frame=\[/ {
-      s = $0; sub(/.* frame=\[/, "", s); gsub(/\]\[/, ",", s); sub(/\].*/, "", s)
+    inwin && / (mF|f)rame=\[/ {
+      s = $0; sub(/.* (mF|f)rame=\[/, "", s); gsub(/\]\[/, ",", s); sub(/\].*/, "", s)
       split(s, v, ","); print v[1], v[2], v[3], v[4]; exit
     }'
 }
@@ -105,7 +114,7 @@ open_about() {   # Help in the band, then About in its dropdown
 }
 
 adb shell am force-stop "$pkg" </dev/null
-adb logcat -c </dev/null
+clear_log
 adb shell am start -n "$comp" </dev/null >/dev/null
 sleep 4
 pid=$(pid_of)
@@ -148,7 +157,7 @@ if [ -n "$fr" ]; then
   wait_gone About 5; check $? "and its OK closes it"
 fi
 [ "$(pid_of)" = "$pid" ]; check $? "the same process ($pid) is still running"
-adb logcat -d </dev/null 2>/dev/null | tr -d '\r' | grep -E "Fatal signal|>>> $pkg <<<|has leaked window" >/dev/null
+adb logcat -d ${since:+-t "$since"} </dev/null 2>/dev/null | tr -d '\r' | grep -E "Fatal signal|>>> $pkg <<<|has leaked window" >/dev/null
 [ $? -ne 0 ]; check $? "no fatal signal, no leaked window"
 adb shell am force-stop "$pkg" </dev/null
 exit $failed

@@ -1270,7 +1270,8 @@ public final class DialogHarness extends Instrumentation {
 
   // ---- Window manager --------------------------------------------------------------
 
-  private static final Pattern FRAME = Pattern.compile(" frame=\\[(-?\\d+),(-?\\d+)\\]\\[(-?\\d+),(-?\\d+)\\]");
+  // A window's frame: "frame=[l,t][r,b]", "mFrame=" on Android 10.
+  private static final Pattern FRAME = Pattern.compile(" (?:mF|f)rame=\\[(-?\\d+),(-?\\d+)\\]\\[(-?\\d+),(-?\\d+)\\]");
 
   // The `dumpsys window windows` block of the window titled `title`, "" if none.
   private String windowBlock(String title) {
@@ -1347,9 +1348,11 @@ public final class DialogHarness extends Instrumentation {
     try {
       AccessibilityNodeInfo root = getUiAutomation().getRootInActiveWindow();
       if (root == null) return null;
+      // Case-blind: below API 30 a button's all-caps transformation reaches
+      // accessibility ("YES" for "Yes").
       for (AccessibilityNodeInfo n : root.findAccessibilityNodeInfosByText(text)) {
         CharSequence t = n.getText();
-        if (t != null && t.toString().equals(text) && n.isVisibleToUser()) return n;
+        if (t != null && t.toString().equalsIgnoreCase(text) && n.isVisibleToUser()) return n;
       }
     } catch (RuntimeException e) { /* not ready */ }
     return null;
@@ -1393,7 +1396,7 @@ public final class DialogHarness extends Instrumentation {
     return ok;
   }
 
-  private void touch(int action, float x, float y, long down, long t) {
+  private boolean touch(int action, float x, float y, long down, long t) {
     MotionEvent.PointerProperties[] pp = { new MotionEvent.PointerProperties() };
     pp[0].id = 0;
     pp[0].toolType = MotionEvent.TOOL_TYPE_FINGER;
@@ -1404,8 +1407,9 @@ public final class DialogHarness extends Instrumentation {
     pc[0].size = 1f;
     MotionEvent e = MotionEvent.obtain(down, t, action, 1, pp, pc, 0, 0, 1f, 1f, 0, 0,
                                        InputDevice.SOURCE_TOUCHSCREEN, 0);
-    inject(e);
+    boolean ok = inject(e);
     e.recycle();
+    return ok;
   }
 
   private static MotionEvent cancelEvent(long t) {
@@ -1417,8 +1421,18 @@ public final class DialogHarness extends Instrumentation {
                               InputDevice.SOURCE_TOUCHSCREEN, 0);
   }
 
+  // A tap. When the dispatcher refuses its UP, the DOWN went to a window that
+  // left between the two (Android 10, a dialog or box still on its way out
+  // right after it closed: the tap's point was under it): the stream is
+  // cancelled and the tap made once more, said in the report.
   private void tapAt(float[] p) {
     long t = SystemClock.uptimeMillis();
+    touch(MotionEvent.ACTION_DOWN, p[0], p[1], t, t);
+    if (touch(MotionEvent.ACTION_UP, p[0], p[1], t, t + 60)) return;
+    getUiAutomation().injectInputEvent(cancelEvent(SystemClock.uptimeMillis()), true);
+    say("  (the tap at " + p[0] + "," + p[1] + " lost its UP: tapped again)");
+    SystemClock.sleep(300);
+    t = SystemClock.uptimeMillis();
     touch(MotionEvent.ACTION_DOWN, p[0], p[1], t, t);
     touch(MotionEvent.ACTION_UP, p[0], p[1], t, t + 60);
   }
@@ -1455,7 +1469,19 @@ public final class DialogHarness extends Instrumentation {
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
     getContext().startActivity(back);
     waitForIdleSync();
+    // Android 10 holds a start from the background for up to 5 s after Home
+    // ("Activity start request ... stopped", the app-switch delay), while the
+    // old surface may still be valid: wait for the Activity to be resumed.
+    waitFor(() -> resumedIsClient(), 10000);
     waitFor(() -> surfaceValid(activity), 5000);
+  }
+
+  private boolean resumedIsClient() {
+    try {
+      for (String l : shell("dumpsys activity activities").split("\n"))
+        if (l.contains("ResumedActivity") && l.contains(PKG + "/")) return true;
+    } catch (Exception e) { /* none */ }
+    return false;
   }
 
   // The current NeuiActivity instance (NeuiBridge.activity, by reflection).
@@ -1665,7 +1691,15 @@ public final class DialogHarness extends Instrumentation {
     return false;
   }
 
+  // `logcat -c` is no barrier on every release: Android 10's logd keeps the
+  // last few seconds of the buffer through it. So a clear also notes the time,
+  // and every `logcat -d` after it asks only for the lines logged since then
+  // (`-t <epoch seconds>`, read on the device's clock like the log's own).
+  private volatile String logSince = "";
+
   private String shell(String cmd) throws Exception {
+    if (cmd.startsWith("logcat -d ")) cmd = "logcat -d " + logSince + cmd.substring(10);
+    final boolean clear = cmd.equals("logcat -c");
     ParcelFileDescriptor pfd = getUiAutomation().executeShellCommand(cmd);
     StringBuilder sb = new StringBuilder();
     try (BufferedReader r = new BufferedReader(new InputStreamReader(
@@ -1674,6 +1708,10 @@ public final class DialogHarness extends Instrumentation {
       while ((line = r.readLine()) != null) sb.append(line).append('\n');
     } finally {
       pfd.close();
+    }
+    if (clear) {
+      long now = System.currentTimeMillis();
+      logSince = String.format(java.util.Locale.ROOT, "-t %d.%03d ", now / 1000, now % 1000);
     }
     return sb.toString();
   }

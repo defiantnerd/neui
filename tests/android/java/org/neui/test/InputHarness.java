@@ -792,11 +792,18 @@ public final class InputHarness extends Instrumentation {
     int r0 = lastInt("TICK ");
     SystemClock.sleep(150);
     int r1 = lastInt("TICK ");
+    // The rate is measured as at the start (2 s, the same bounds), after a
+    // second for the surface to come back: in that first second a 2-core
+    // software-GL emulator delivered 12-13 of the 20 ticks while it rebuilt
+    // the surface, and 40 in 2 s before the Home.
     SystemClock.sleep(1000);
     int r2 = lastInt("TICK "), ra2 = lastInt("ANIM ");
-    say(phase + ": resumed: " + (r1 - r0) + " ticks in the first 150 ms, " + (r2 - r1) + " in the next second");
+    SystemClock.sleep(2000);
+    int r3 = lastInt("TICK ");
+    say(phase + ": resumed: " + (r1 - r0) + " ticks in the first 150 ms, " + (r2 - r1) + " in the next second, "
+        + (r3 - r2) + " in the 2 s after");
     check(r1 - r0 <= 4, phase + ": no catch-up burst after resuming");
-    check(r2 - r1 >= 14, phase + ": the timer ticks again");
+    check(r3 - r2 >= 30 && r3 - r2 <= 42, phase + ": the timer ticks again, about 20 times a second");
     check(ra2 > sa1, phase + ": the clock runs again");
   }
 
@@ -806,6 +813,13 @@ public final class InputHarness extends Instrumentation {
     int before = pixelAt(px);
     String other = was.equals("yes") ? "no" : "yes";
     shell("cmd uimode night " + other);
+    if (!nightMode().equals(other)) {
+      // The API 29 `default` image locks day / night (`dumpsys uimode`:
+      // mNightModeLocked=true): the command changes nothing.
+      say("SKIP: night mode switch: the system keeps night mode '" + nightMode() + "' (locked on this image: "
+          + shell("dumpsys uimode").contains("mNightModeLocked=true") + ")");
+      return;
+    }
     boolean changed = waitFor(() -> pixelAt(px) != before, 5000);
     int after = pixelAt(px);
     say(String.format(Locale.ROOT, "night mode %s -> %s: background %08x -> %08x", was, other, before, after));
@@ -844,12 +858,35 @@ public final class InputHarness extends Instrumentation {
       return;
     }
     int topBefore = ints(lastLog("INSETS "), 1)[1];
+    final int sysBefore = systemTopPx();
     clearLog();
     shell("cmd overlay enable-exclusive --category " + tallPkg);
-    String m = waitLogMatching("INSETS ", l -> { int[] v = ints(l, 1); return v != null && v[1] > topBefore; }, 8000);
-    check(m != null, "cutout: METRICS_CHANGED with a taller top inset (" + m + ", was " + topBefore + ")");
+    // The emulated cutout makes the top inset taller only where it reaches
+    // below the status bar and any cutout the display already has: Android's
+    // own top inset says whether it does (the pixel_6 profile's API 36 image
+    // has a cutout of its own, its status bar 49 dp, as tall as the tall one).
+    final int[] sysSeen = { -1 };   // the last top inset Android reported (none while it relays out)
+    if (!waitFor(() -> { int t = systemTopPx(); if (t >= 0) sysSeen[0] = t; return t > sysBefore; }, 8000)) {
+      if (sysBefore < 0 || sysSeen[0] < 0)
+        check(false, "cutout: Android's own top inset can be read (" + sysBefore + ", " + sysSeen[0] + ")");
+      else
+        say("SKIP: cutout: the emulated cutout leaves Android's own top inset at " + sysSeen[0]
+            + " px (was " + sysBefore + "): no taller top inset to report");
+    } else {
+      String m = waitLogMatching("INSETS ", l -> { int[] v = ints(l, 1); return v != null && v[1] > topBefore; }, 8000);
+      check(m != null, "cutout: METRICS_CHANGED with a taller top inset (" + m + ", was " + topBefore + ")");
+    }
     clearLog();
     ua.setRotation(UiAutomation.ROTATION_FREEZE_90);
+    if (waitLogMatching("RESIZE ", l -> { int[] v = ints(l, 1); return v != null && v[0] > v[1]; }, 4000) == null) {
+      // Android 10 can drop a turn asked for while it still applies the
+      // overlay (its user_rotation is written back): ask once more.
+      say("cutout in landscape: no RESIZE to landscape after 4 s (user_rotation "
+          + shell("settings get system user_rotation").trim() + "): turning again");
+      ua.setRotation(UiAutomation.ROTATION_FREEZE_0);
+      SystemClock.sleep(500);
+      ua.setRotation(UiAutomation.ROTATION_FREEZE_90);
+    }
     String side = waitLogMatching("INSETS ", l -> { int[] v = ints(l, 1); return v != null && (v[0] > 0 || v[2] > 0); }, 8000);
     check(side != null, "cutout in landscape: a side inset is reported (" + side + ")");
     String cl = lastLog("CLIENT ");
@@ -877,6 +914,22 @@ public final class InputHarness extends Instrumentation {
       Log.w(TAG, "pointer icon: " + e);
       return -1;
     }
+  }
+
+  // Android's own top inset of the Activity's window in px: the status bar or
+  // the display cutout, whichever reaches lower. -1 when there are none yet.
+  @SuppressWarnings("deprecation")
+  private int systemTopPx() {
+    final int[] top = { -1 };
+    runOnMainSync(() -> {
+      android.view.WindowInsets wi = activity.getWindow().getDecorView().getRootWindowInsets();
+      if (wi == null) return;
+      int t = wi.getSystemWindowInsetTop();
+      android.view.DisplayCutout dc = wi.getDisplayCutout();
+      if (dc != null) t = Math.max(t, dc.getSafeInsetTop());
+      top[0] = t;
+    });
+    return top[0];
   }
 
   // ---- Settings ------------------------------------------------------------------
@@ -1195,7 +1248,15 @@ public final class InputHarness extends Instrumentation {
     return sv != null && sv.getHolder().getSurface().isValid();
   }
 
+  // `logcat -c` is no barrier on every release: Android 10's logd keeps the
+  // last few seconds of the buffer through it. So a clear also notes the time,
+  // and every `logcat -d` after it asks only for the lines logged since then
+  // (`-t <epoch seconds>`, read on the device's clock like the log's own).
+  private volatile String logSince = "";
+
   private String shell(String cmd) throws Exception {
+    if (cmd.startsWith("logcat -d ")) cmd = "logcat -d " + logSince + cmd.substring(10);
+    final boolean clear = cmd.equals("logcat -c");
     ParcelFileDescriptor pfd = getUiAutomation().executeShellCommand(cmd);
     StringBuilder sb = new StringBuilder();
     try (BufferedReader r = new BufferedReader(new InputStreamReader(
@@ -1204,6 +1265,10 @@ public final class InputHarness extends Instrumentation {
       while ((line = r.readLine()) != null) sb.append(line).append('\n');
     } finally {
       pfd.close();
+    }
+    if (clear) {
+      long now = System.currentTimeMillis();
+      logSince = String.format(java.util.Locale.ROOT, "-t %d.%03d ", now / 1000, now % 1000);
     }
     return sb.toString();
   }

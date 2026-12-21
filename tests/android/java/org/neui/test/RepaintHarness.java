@@ -142,6 +142,16 @@ public final class RepaintHarness extends Instrumentation {
   private void run() throws Exception {
     mode = args.getString("mode", "gpu");
     say("mode " + mode);
+    String gles = "";
+    for (String l : shell("dumpsys SurfaceFlinger").split("\n"))
+      if (l.trim().startsWith("GLES:")) { gles = l.trim(); break; }
+    // Only on request (-e gpu_pixels report): by default they assert everywhere.
+    gpuPixelsReportOnly = mode.equals("gpu") && gles.contains("SwiftShader")
+        && "report".equals(args.getString("gpu_pixels", ""));
+    if (gpuPixelsReportOnly)
+      say("NOTE: the GPU is SwiftShader (" + gles + "): GPU pixel comparisons are reported, not asserted");
+    else if (mode.equals("gpu") && gles.contains("SwiftShader"))
+      say("NOTE: the GPU is SwiftShader (" + gles + "): GPU pixel comparisons assert (-e gpu_pixels report to only report)");
     UiAutomation ua = getUiAutomation();
     ua.setRotation(UiAutomation.ROTATION_FREEZE_0);
     shell("logcat -c");
@@ -159,6 +169,7 @@ public final class RepaintHarness extends Instrumentation {
     check(waitFor(() -> stat(mainTarget(), "statFull") > 0, 8000), "the client painted its first frame");
     SystemClock.sleep(600);
     Object t = mainTarget();
+    settle(t);   // the start's frames (insets, a RESIZE) are over before the first step
     say("first frame: hardware canvas " + call(t, "lastFrameHardware"));
     if (mode.equals("software"))
       check(Boolean.FALSE.equals(call(t, "lastFrameHardware")), "software mode: the canvas is not hardware accelerated");
@@ -191,7 +202,7 @@ public final class RepaintHarness extends Instrumentation {
         avg(stat(t, "statOpsPartial"), stat(t, "statPartial")), ms(stat(t, "statReplayNsPartial"), stat(t, "statPartial")),
         ms(stat(t, "statDrawNsPartial"), stat(t, "statPartial"))));
     if (!strict()) judgePending();
-    check(compared > 0 && identical == compared, "every partial frame equals its full repaint ("
+    pixelCheck(compared > 0 && identical == compared, "every partial frame equals its full repaint ("
           + identical + " of " + compared + (strict() ? ", exactly" : ", up to the GPU's own noise") + ")");
     if (mode.equals("fullrepaint")) {
       check(part == 0, "NEUI_DEBUG_FULL_REPAINT=1: no partial frame (" + part + ")");
@@ -276,6 +287,23 @@ public final class RepaintHarness extends Instrumentation {
   // a GPU step passes when every pixel it differs in is one of them.
   private boolean strict() { return mode.equals("software"); }
 
+  // SwiftShader (the emulator's software GPU, CI's renderer): its noise is
+  // beyond the model below. Measured on API 36 (Vulkan SwiftShader under
+  // ANGLE): full repaints of unchanged content differ in up to 12400 px,
+  // a partial frame changes 9000-12700 px outside its damage by one level,
+  // and a path cut by a patch's clip gets other edge coverage (474 px, up to
+  // 69 levels, along the half-transparent overlay's border) - where the
+  // host-GPU image and API 29's SwiftShader stay within the model. With
+  // -e gpu_pixels report the GPU pixel comparisons are reported there, not
+  // asserted; every structural check (partial frames taken, full repaints
+  // painted) still asserts. Without it they assert.
+  private boolean gpuPixelsReportOnly;
+
+  private void pixelCheck(boolean ok, String what) {
+    if (ok || !gpuPixelsReportOnly) { check(ok, what); return; }
+    say("REPORT (SwiftShader): " + what);
+  }
+
   static final class Pending {
     final String what, surf;
     final int[] px;      // differing pixel indices
@@ -342,7 +370,7 @@ public final class RepaintHarness extends Instrumentation {
     int bound = strict() ? 0 : OUTSIDE_BOUND;
     if (na.size() > bound) {
       int w = a.getWidth(), first = na.get(0);
-      check(false, String.format(Locale.ROOT,
+      pixelCheck(false, String.format(Locale.ROOT,
           "%s: the partial frame changed %d px outside its damage (at most %d allowed), first at %d,%d",
           what, na.size(), bound, first % w, first / w));
       save(a, "outside-" + seq + "-partial.png");
@@ -450,7 +478,7 @@ public final class RepaintHarness extends Instrumentation {
         if (first < 0) first = i;
       }
       if (unexplained == 0) ++identical;
-      check(unexplained == 0, String.format(Locale.ROOT,
+      pixelCheck(unexplained == 0, String.format(Locale.ROOT,
           "%s: the %d px that differ (at most %d levels) differ between renderings of unchanged content too, "
           + "or by at most 4 levels (%d); unexplained: %d",
           p.what, p.px.length, maxd, rounding, unexplained));
@@ -619,6 +647,7 @@ public final class RepaintHarness extends Instrumentation {
 
   private void surfaceLoss() throws Exception {
     step("before Home", "set 8 90", true);
+    final long fullAtHome = stat(mainTarget(), "statFull");
     shell("input keyevent KEYCODE_HOME");
     prevFull = null;
     check(waitFor(() -> !surfaceValid(activity), 5000), "Home: the surface went");
@@ -630,7 +659,12 @@ public final class RepaintHarness extends Instrumentation {
     getContext().startActivity(back);
     waitForIdleSync();
     check(waitFor(() -> surfaceValid(currentActivity()), 5000), "return: the surface is back");
-    SystemClock.sleep(500);
+    // The frame that repaints the returned surface is a full one; the next
+    // step must not catch it (a 2-core software-GL emulator presented it more
+    // than 500 ms after the surface was back).
+    final Object rt = mainTarget();
+    check(waitFor(() -> stat(rt, "statFull") > fullAtHome, 5000), "return: a full frame repaints the surface");
+    settle(rt);
     step("after return", "set 8 92", true);
     step("after return, again", "set 9 93", true);
   }
@@ -933,7 +967,15 @@ public final class RepaintHarness extends Instrumentation {
     return false;
   }
 
+  // `logcat -c` is no barrier on every release: Android 10's logd keeps the
+  // last few seconds of the buffer through it. So a clear also notes the time,
+  // and every `logcat -d` after it asks only for the lines logged since then
+  // (`-t <epoch seconds>`, read on the device's clock like the log's own).
+  private volatile String logSince = "";
+
   private String shell(String cmd) throws Exception {
+    if (cmd.startsWith("logcat -d ")) cmd = "logcat -d " + logSince + cmd.substring(10);
+    final boolean clear = cmd.equals("logcat -c");
     ParcelFileDescriptor pfd = getUiAutomation().executeShellCommand(cmd);
     StringBuilder sb = new StringBuilder();
     try (BufferedReader r = new BufferedReader(new InputStreamReader(
@@ -942,6 +984,10 @@ public final class RepaintHarness extends Instrumentation {
       while ((line = r.readLine()) != null) sb.append(line).append('\n');
     } finally {
       pfd.close();
+    }
+    if (clear) {
+      long now = System.currentTimeMillis();
+      logSince = String.format(java.util.Locale.ROOT, "-t %d.%03d ", now / 1000, now % 1000);
     }
     return sb.toString();
   }
