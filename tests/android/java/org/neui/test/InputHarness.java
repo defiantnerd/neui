@@ -852,6 +852,14 @@ public final class InputHarness extends Instrumentation {
     SystemClock.sleep(800);
     say("landscape: " + lastLog("CLIENT ") + " / " + lastLog("INSETS "));
     ua.setRotation(UiAutomation.ROTATION_FREEZE_0);
+    if (waitLogMatching("RESIZE ", l -> { int[] v = ints(l, 1); return v != null && v[0] < v[1]; }, 4000) == null) {
+      // Android 10 can drop a turn, as below: ask once more, and say so.
+      say("rotation back: no RESIZE to portrait after 4 s (user_rotation "
+          + shell("settings get system user_rotation").trim() + "): turning again");
+      ua.setRotation(UiAutomation.ROTATION_FREEZE_90);
+      SystemClock.sleep(500);
+      ua.setRotation(UiAutomation.ROTATION_FREEZE_0);
+    }
     check(waitLogMatching("RESIZE ", l -> { int[] v = ints(l, 1); return v != null && v[0] < v[1]; }, 6000) != null,
           "rotation back: RESIZE to portrait");
     SystemClock.sleep(800);
