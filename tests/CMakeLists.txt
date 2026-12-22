@@ -774,13 +774,24 @@ if(ANDROID)
     MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/RepaintHarnessManifest.xml.in"
     JAVA_SOURCES android/java/org/neui/test/RepaintHarness.java)
   if(CMAKE_HOST_UNIX)
+    # ON: on a software GPU (SwiftShader) the GPU run prints its pixel
+    # comparisons instead of asserting them; the structural checks and the
+    # software run, which is exact, still assert. For CI's API 36 image, where
+    # the software GPU renders the same tree differently from frame to frame.
+    # Never on by default; the run says so at its start. No effect on a real GPU.
+    option(NEUI_ANDROID_REPAINT_GPU_REPORT_ONLY
+           "neui_android_repaint_gpu: report GPU pixel differences on a software GPU instead of failing" OFF)
     foreach(mode gpu software fullrepaint)
+      set(neui_repaint_args "")
+      if(NEUI_ANDROID_REPAINT_GPU_REPORT_ONLY AND mode STREQUAL "gpu")
+        set(neui_repaint_args -e gpu_pixels report)
+      endif()
       add_test(NAME neui_android_repaint_${mode}
                COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
                        org.neui.tests.repaint_harness/org.neui.test.RepaintHarness
                        "${CMAKE_BINARY_DIR}/apk/neui_repaint_client/neui_repaint_client.apk"
                        "${CMAKE_BINARY_DIR}/apk/neui_repaint_harness/neui_repaint_harness.apk"
-                       -- -e mode ${mode})
+                       -- -e mode ${mode} ${neui_repaint_args})
       # It turns the screen and changes the font scale and the density:
       # never alongside another test that looks at the screen.
       set_tests_properties(neui_android_repaint_${mode} PROPERTIES RUN_SERIAL ON TIMEOUT 420)

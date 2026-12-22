@@ -227,10 +227,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # repaint_gpu_report: the API 36 image's software GPU renders the
+          # same tree differently from frame to frame, so the GPU repaint
+          # test reports its pixel comparisons there instead of asserting
+          # them (docs/host-android.md, "SwiftShader"). API 29 asserts.
           - api: 29
             target: default
+            repaint_gpu_report: 'OFF'
           - api: 36
             target: google_apis
+            repaint_gpu_report: 'ON'
     env:
       NDK_VERSION: 30.0.16248370
       BUILD_TOOLS: 37.0.0
@@ -268,6 +274,7 @@ jobs:
           -DNEUI_ANDROID_COMPILE_SDK=36
           -DNEUI_ANDROID_TEST_TIMEOUT_SCALE=3
           -DNEUI_ANDROID_SHADER_SMOKE_REPORT_ONLY=ON
+          -DNEUI_ANDROID_REPAINT_GPU_REPORT_ONLY=${{ matrix.repaint_gpu_report }}
           -DNEUI_WERROR=ON
 
       - name: Build
