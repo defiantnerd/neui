@@ -141,9 +141,14 @@ sleep 1
 pid=""
 if open_picker "process killed"; then
   old=$pid
-  adb shell am kill "$pkg" </dev/null
+  # am kill only ends a process the system already counts as in the
+  # background, which a slow emulator gets to late: asked again until it does.
   dead=1
-  for _ in $(seq 1 50); do [ "$(pid_of)" != "$old" ] && { dead=0; break; }; sleep 0.1; done
+  for i in $(seq 1 100); do
+    [ $((i % 10)) = 1 ] && adb shell am kill "$pkg" </dev/null
+    [ "$(pid_of)" != "$old" ] && { dead=0; break; }
+    sleep 0.1
+  done
   check $dead "process killed: am kill ended the client's process under the picker"
   # Pick the seeded document by its row.
   adb shell uiautomator dump /sdcard/neui-files-end.xml </dev/null >/dev/null 2>&1

@@ -998,6 +998,9 @@ public final class DialogHarness extends Instrumentation {
     // Message boxes too: 20 Yes / No / Cancel boxes, answered.
     for (int i = 0; i < 20; ++i) {
       clearLog();
+      // The previous box's window may still be on its way out when its node
+      // is gone: a tap sent before the Activity has the focus back is lost.
+      waitFor(activity::hasWindowFocus, 3000);
       tapAt(center(BTN_YNC));
       if (!waitFor(() -> node("Cancel") != null, 4000)) { check(false, "box cycle " + i + ": the box is up"); return; }
       press("Cancel");

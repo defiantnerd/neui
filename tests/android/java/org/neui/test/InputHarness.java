@@ -789,9 +789,13 @@ public final class InputHarness extends Instrumentation {
     getContext().startActivity(back);
     waitForIdleSync();
     check(waitFor(() -> surfaceValid(activity), 5000), phase + ": back: the surface is there again");
+    // The window is measured, not assumed: reading the log takes its own time
+    // on a slow emulator, and 150 ms that really were 250 hold two more ticks.
+    long u0 = SystemClock.uptimeMillis();
     int r0 = lastInt("TICK ");
     SystemClock.sleep(150);
     int r1 = lastInt("TICK ");
+    long burstMs = SystemClock.uptimeMillis() - u0;
     // The rate is measured as at the start (2 s, the same bounds), after a
     // second for the surface to come back: in that first second a 2-core
     // software-GL emulator delivered 12-13 of the 20 ticks while it rebuilt
@@ -800,9 +804,10 @@ public final class InputHarness extends Instrumentation {
     int r2 = lastInt("TICK "), ra2 = lastInt("ANIM ");
     SystemClock.sleep(2000);
     int r3 = lastInt("TICK ");
-    say(phase + ": resumed: " + (r1 - r0) + " ticks in the first 150 ms, " + (r2 - r1) + " in the next second, "
+    say(phase + ": resumed: " + (r1 - r0) + " ticks in the first " + burstMs + " ms, " + (r2 - r1) + " in the next second, "
         + (r3 - r2) + " in the 2 s after");
-    check(r1 - r0 <= 4, phase + ": no catch-up burst after resuming");
+    // One tick per 50 ms plus two; a catch-up after 2.4 s stopped would be 48.
+    check(r1 - r0 <= burstMs / 50 + 2, phase + ": no catch-up burst after resuming");
     check(r3 - r2 >= 30 && r3 - r2 <= 42, phase + ": the timer ticks again, about 20 times a second");
     check(ra2 > sa1, phase + ": the clock runs again");
   }
