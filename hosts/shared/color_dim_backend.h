@@ -52,7 +52,8 @@ namespace neui_detail
   // A slot appended to neui_render_backend_t must be looked at here: if it
   // carries a colour, ColorDimBackend has to scale it, or a disabled widget
   // that draws with it is not dimmed.
-  static_assert(offsetof(neui_render_backend_t, draw_shader_program_textured) + sizeof(void*)
+  // (shader_program_language carries none: it only names a language.)
+  static_assert(offsetof(neui_render_backend_t, shader_program_language) + sizeof(void*)
                   == sizeof(neui_render_backend_t),
                 "neui_render_backend_t grew: check whether ColorDimBackend must scale the new slot");
 

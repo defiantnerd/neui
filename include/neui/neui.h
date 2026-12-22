@@ -38,6 +38,7 @@
 #include "d/a11y.h"
 #include "d/ios.h"
 #include "d/web.h"
+#include "d/android.h"
 
 #ifdef __cplusplus
 extern "C" {

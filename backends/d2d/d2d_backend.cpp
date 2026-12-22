@@ -1880,6 +1880,12 @@ namespace neui_d2d_backend
     return shader::draw(ctx->target, current_alpha(ctx), program, x, y, w, h, constants, count, tex, tex_count);
   }
 
+  // The language create_shader_program compiles.
+  static int d2d_shader_program_language(void)
+  {
+    return NEUI_SHADER_LANG_HLSL_D2D;
+  }
+
   // `current` is in DIPs; the target's DPI maps a DIP to dpi/96 pixels.
   static void d2d_get_device_transform(neui_render_ctx_t raw, float m[6])
   {
@@ -2206,6 +2212,7 @@ namespace neui_d2d_backend
     d2d_destroy_shader_program,
     d2d_draw_shader_program,
     d2d_draw_shader_program_textured,
+    d2d_shader_program_language,
   };
 
   neui_render_backend_t* get_backend() { return &backend; }

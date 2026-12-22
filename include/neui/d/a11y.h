@@ -62,7 +62,8 @@ extern "C" {
 //   Linux   - NO provider yet. Declarations are accepted and stored, and cost
 //             nothing, but nothing reads them: AT-SPI is a separate piece of work.
 //             A neui window stays opaque to Orca today.
-//   iOS / null - no provider (iOS would need UIAccessibility).
+//   iOS / null / web / Android - no provider (iOS would need UIAccessibility,
+//             Android an AccessibilityNodeProvider for TalkBack).
 // Declaring roles is still worthwhile on every platform: the calls are cheap, and
 // a platform gaining a provider later picks them up with no client change.
 #define NEUI_API_A11Y "com.defiantnerd.neui.extension.a11y/0"

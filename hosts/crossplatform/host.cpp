@@ -209,6 +209,10 @@ namespace xpl_host
     // Web page interop (d/web.h); NULL on every other build.
     if (!strcmp(iface, NEUI_API_WEB))       return platform_web_api();
 #endif
+#if defined(NEUI_PLATFORM_ANDROID)
+    // Android specialities (d/android.h); NULL on every other build.
+    if (!strcmp(iface, NEUI_API_ANDROID))   return platform_android_api();
+#endif
     return nullptr;
   }
 
@@ -360,6 +364,11 @@ namespace xpl_host
     // Drops this session's idle-timer hold and restores any brightness it
     // changed - the promises d/ios.h makes about both are kept here.
     platform_ios_session_shutdown(_session_id);
+#endif
+#if defined(NEUI_PLATFORM_ANDROID)
+    // Drops this session's keep-screen-on hold and the orientation / bar
+    // requests it made - the promises d/android.h makes.
+    platform_android_session_shutdown(_session_id);
 #endif
   }
 
@@ -2225,11 +2234,22 @@ namespace xpl_host
     return true;
   }
 
+  // NEUI_ATTR_READONLY on an INPUTBOX: navigation, selection and copy work,
+  // nothing edits the text - the MULTILINE rule (typed characters, Backspace,
+  // Delete, cut, paste, undo / redo, IME composition, insert_text).
+  static bool ib_readonly(const WidgetData& wd)
+  {
+    return wd.attrs && wd.attrs->get_int(NEUI_ATTR_READONLY, 0) != 0;
+  }
+
   // IME composition state machine for the single-line input box.
   bool InputBoxWidget::on_composition(int kind, const char* utf8,
                                       int byte_len, int caret_byte,
                                       const uint8_t* per_byte_attrs)
   {
+    // A read-only field refuses a composition (as MULTILINE does); one that
+    // runs already may still end.
+    if (ib_readonly(*this) && kind != COMP_END) return false;
     switch (kind) {
     case COMP_START:
       composition_pre_state = neui_detail::EditState{ text, cursor_pos, sel_anchor };
@@ -2303,6 +2323,7 @@ namespace xpl_host
     using namespace neui_detail;
     const bool shift = (modifiers & NEUI_KMOD_SHIFT) != 0;
     const bool ctrl  = (modifiers & NEUI_KMOD_CTRL)  != 0;
+    const bool readonly = ib_readonly(*this);
 
     switch (keycode) {
     case NEUI_KEY_LEFT:
@@ -2322,9 +2343,11 @@ namespace xpl_host
       overwrite_mode = !overwrite_mode;
       repaint(); return true;
     case NEUI_KEY_BACK:
+      if (readonly) return true;
       te_backspace     (text, cursor_pos, sel_anchor, ctrl, &history);
       repaint(); return true;
     case NEUI_KEY_DELETE:
+      if (readonly) return true;
       te_delete_forward(text, cursor_pos, sel_anchor, ctrl, &history);
       repaint(); return true;
     case NEUI_KEY_A:
@@ -2347,7 +2370,6 @@ namespace xpl_host
       break;
     case NEUI_KEY_X:
       if (ctrl) {
-        bool readonly = attrs && attrs->get_int(NEUI_ATTR_READONLY, 0) != 0;
         std::string sel = te_selected_text(text, cursor_pos, sel_anchor);
         if (!sel.empty()) {
           platform_clipboard_set_text(sel.c_str(), (uint32_t)sel.size());
@@ -2363,7 +2385,6 @@ namespace xpl_host
       break;
     case NEUI_KEY_V:
       if (ctrl) {
-        bool readonly = attrs && attrs->get_int(NEUI_ATTR_READONLY, 0) != 0;
         if (readonly) return true;
         int n = platform_clipboard_get_text(nullptr, 0);
         if (n > 0) {
@@ -2379,6 +2400,7 @@ namespace xpl_host
       break;
     case NEUI_KEY_Z:
       if (ctrl) {
+        if (readonly) return true;
         if (shift) te_redo(text, cursor_pos, sel_anchor, history);
         else       te_undo(text, cursor_pos, sel_anchor, history);
         repaint();
@@ -2387,6 +2409,7 @@ namespace xpl_host
       break;
     case NEUI_KEY_Y:
       if (ctrl) {
+        if (readonly) return true;
         te_redo(text, cursor_pos, sel_anchor, history);
         repaint();
         return true;
@@ -2441,6 +2464,7 @@ namespace xpl_host
   bool InputBoxWidget::on_keychar(uint32_t codepoint, uint32_t /*modifiers*/)
   {
     using namespace neui_detail;
+    if (ib_readonly(*this)) return false;
     if (codepoint < 0x20 || codepoint == 0x7F) return false;
     char buf[4];
     int  n = te_encode_utf8(codepoint, buf);
@@ -2463,8 +2487,7 @@ namespace xpl_host
 
   bool InputBoxWidget::insert_text(const std::string& utf8)
   {
-    bool readonly = attrs && attrs->get_int(NEUI_ATTR_READONLY, 0) != 0;
-    if (readonly || utf8.empty()) return false;
+    if (ib_readonly(*this) || utf8.empty()) return false;
     neui_detail::te_paste(text, cursor_pos, sel_anchor, utf8,
                           /*strip_newlines=*/true, &history);
     repaint();
@@ -5799,6 +5822,13 @@ namespace xpl_host
     return inset;
   }
 
+  int Session::menubar_band_top(uint32_t frame_index)
+  {
+    if (!platform_menubar_in_frame() || !_widgets.exists(frame_index)) return 0;
+    const int top = platform_frame_extra_top_inset(_widgets[frame_index].native_handle, true);
+    return top > 0 ? top : 0;
+  }
+
   // The usable content area of a widget, in the widget's own coordinate space
   // (logical px). For a frame this excludes any in-frame menubar band: the
   // returned origin (0, top_inset) is where child (0,0) lands in window space,
@@ -5928,6 +5958,22 @@ namespace xpl_host
 
     int fw = _widgets.exists(frame_index) ? _widgets[frame_index].width  : 0;
     int fh = _widgets.exists(frame_index) ? _widgets[frame_index].height : 0;
+
+    // The band and its cascade below the platform's extra top inset (0 on
+    // Linux / the web): everything here is laid out from the band's top, and
+    // the input handlers subtract the same offset.
+    const int band_top = menubar_band_top(frame_index);
+    const bool shifted = band_top > 0 && _backend->push_transform && _backend->translate &&
+                         _backend->pop_transform;
+    if (shifted) {
+      _backend->push_transform(ctx);
+      _backend->translate(ctx, 0.0f, (float)band_top);
+      fh -= band_top;
+    }
+    struct PopOnExit {
+      neui_render_backend_t* be; neui_render_ctx_t c; bool on;
+      ~PopOnExit() { if (on) be->pop_transform(c); }
+    } pop_on_exit{ _backend, ctx, shifted };
 
     std::vector<MenuBandItem> band;
     mb_build_band(this, ctx, mb, band);
@@ -7022,6 +7068,10 @@ namespace xpl_host
     uint32_t this_mb_index = frame_menubar_index(_widgets, frame_index);
     neui_render_ctx_t ctx = _widgets[frame_index].render_ctx;
     int fw = _widgets[frame_index].width, fh = _widgets[frame_index].height;
+    // Band-relative, as paint_menubar lays it out (menubar_band_top).
+    const int band_top = menubar_band_top(frame_index);
+    ly -= (float)band_top;
+    fh -= band_top;
     bool mine = _menu_open && _menu_bar == this_mb_index;
 
     std::vector<MenuBandItem> band;
@@ -7074,7 +7124,11 @@ namespace xpl_host
         if (r.enabled) {
           uint32_t cmd_id = mb.menu_items.at(r.item_id).cmd_id;
           close_menubar_menu();
-          dispatch_menu_event(cmd_id);
+          // This menu bar's own item: command ids restart at 0x8000 in every
+          // menu bar, so the session-wide dispatch_menu_event would hand the
+          // pick to the first bar holding the same id (another frame's - a
+          // dialog's menu picked its owner's item).
+          dispatch_menu_command(*mbp, cmd_id);
         }
         return true;  // disabled leaf: consume, no action
       }
@@ -7095,6 +7149,10 @@ namespace xpl_host
     const MenubarWidget& mb = *mbp;
     neui_render_ctx_t ctx = _widgets[frame_index].render_ctx;
     int fw = _widgets[frame_index].width, fh = _widgets[frame_index].height;
+    // Band-relative, as paint_menubar lays it out (menubar_band_top).
+    const int band_top = menubar_band_top(frame_index);
+    ly -= (float)band_top;
+    fh -= band_top;
 
     std::vector<MenuBandItem> band;
     mb_build_band(this, ctx, mb, band);
@@ -7153,6 +7211,7 @@ namespace xpl_host
       }
       return false;
     }
+    ly -= (float)menubar_band_top(frame_index);   // band-relative (paint_menubar)
     // Below the band: clear any highlight and let normal widget hover proceed.
     if (ly < 0.0f || ly >= (float)MENUBAR_BAND_H) {
       if (_menu_band_hover != 0) {
@@ -7282,7 +7341,7 @@ namespace xpl_host
         } else if (menu_item_enabled(mb, _menu_hover_item)) {
           uint32_t cmd_id = mb.menu_items.at(_menu_hover_item).cmd_id;
           close_menubar_menu();
-          dispatch_menu_event(cmd_id);
+          dispatch_menu_command(*mbp, cmd_id);   // this bar's own item (see handle_menubar_click)
         }
       }
       return true;
@@ -7313,7 +7372,9 @@ namespace xpl_host
         // disabled UIKeyCommand element would otherwise still dispatch.
         if (!mi.enabled) continue;
         if (mi.shortcut_key == keycode && (mi.shortcut_mods & mask) == mods) {
-          dispatch_menu_event(mi.cmd_id);
+          // This bar's own item, not the first bar with the same command id
+          // (see handle_menubar_click).
+          dispatch_menu_command(*mbp, mi.cmd_id);
           return true;  // accelerator fired (consumed regardless of handler)
         }
       }
@@ -8424,6 +8485,7 @@ namespace xpl_host
 
     case NEUI_KEY_Z:
       if (ctrl) {
+        if (readonly) return true;
         if (shift) te_redo(text, cursor_pos, sel_anchor, history);
         else       te_undo(text, cursor_pos, sel_anchor, history);
         scroll(); repaint();
@@ -8433,6 +8495,7 @@ namespace xpl_host
 
     case NEUI_KEY_Y:
       if (ctrl) {
+        if (readonly) return true;
         te_redo(text, cursor_pos, sel_anchor, history);
         scroll(); repaint();
         return true;
@@ -9951,6 +10014,9 @@ namespace xpl_host
 
     const auto& fw = _widgets[frame_index];
     neui_render_ctx_t ctx = fw.render_ctx;
+    // A menu bar's band and cascade sit below the platform's extra top inset
+    // (menubar_band_top); a popup is placed in frame coordinates already.
+    const int band_top = is_popup ? 0 : menubar_band_top(frame_index);
     // Text measurement needs a context. Reporting nothing beats reporting rects
     // measured as zero-width, which would collapse every item onto one point.
     if (!ctx) return;
@@ -9973,7 +10039,7 @@ namespace xpl_host
         MenuElementRect e;
         e.item_id     = b.item_id;
         e.parent_item = 0;
-        e.x = b.x; e.y = 0; e.w = b.w; e.h = band_h;
+        e.x = b.x; e.y = band_top; e.w = b.w; e.h = band_h;
         e.has_submenu = menu_item_has_children(mb, b.item_id);
         // Same rule mb_build_columns applies to a dropdown row: a submenu
         // holder reports its own flag (a validate() verdict is about a command,
@@ -10000,7 +10066,7 @@ namespace xpl_host
       mb_build_columns(this, ctx, mb, tp_px(fw.width, sc), tp_px(fw.height, sc), kNoBand,
                        path, cols, tp_px(_tree_popup_x, sc), tp_px(_tree_popup_y, sc));
     } else {
-      mb_build_columns(this, ctx, mb, fw.width, fw.height, band, path, cols);
+      mb_build_columns(this, ctx, mb, fw.width, fw.height - band_top, band, path, cols);
     }
     auto logical = [sc](int px) { return static_cast<int>(static_cast<float>(px) / sc + 0.5f); };
 
@@ -10010,7 +10076,7 @@ namespace xpl_host
         MenuElementRect e;
         e.item_id     = r.item_id;
         e.parent_item = col.parent_item;
-        e.x = logical(col.x + r.x); e.y = logical(col.y + r.y);
+        e.x = logical(col.x + r.x); e.y = logical(col.y + r.y) + band_top;
         e.w = logical(r.w);         e.h = logical(r.h);
         e.enabled     = r.enabled;
         e.checked     = r.checked;

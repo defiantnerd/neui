@@ -100,6 +100,19 @@ elseif(EMSCRIPTEN)
     target_link_options(neui-xplhost INTERFACE "-sASYNCIFY"
       "-sASYNCIFY_STACK_SIZE=${NEUI_WEB_ASYNCIFY_STACK}")
   endif()
+elseif(ANDROID)
+  # Android (plans/android-host.md). MUST come before the UNIX branch: the
+  # NDK toolchain sets UNIX too. The HWUI backend (GPU) + the platform layer
+  # that runs the client's main() on a native thread; shaders run on the CPU
+  # executor and are drawn as bitmaps. android_main.cpp is the app entry
+  # (JNI_OnLoad); an app's link pulls it in with `-u JNI_OnLoad`
+  # (neui_link_example), as WinMain is pulled from neui-win32host.
+  target_sources(neui-xplhost PRIVATE platform_android.cpp android_main.cpp)
+  target_compile_definitions(neui-xplhost PRIVATE NEUI_PLATFORM_ANDROID=1)
+  target_include_directories(neui-xplhost SYSTEM PRIVATE
+    ${PROJECT_SOURCE_DIR}/third_party/stb)
+  # android: ALooper / AChoreographer.
+  target_link_libraries(neui-xplhost PRIVATE neui-backend-hwui android log)
 elseif(UNIX)
   # Linux (and other X11 Unixes): Cairo software backend + X11 platform layer.
   find_package(PkgConfig REQUIRED)

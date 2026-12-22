@@ -18,11 +18,35 @@
 
 namespace neui_detail
 {
+  // A platform's own store of bundled files - the resources packed into the
+  // app itself rather than lying next to it on the file system (Android: the
+  // APK's assets, read through AAssetManager). Returns true with the bytes in
+  // `out` when it has `path`, false otherwise. Null - the default, and what
+  // every platform but Android keeps - means "no such store".
+  using bundled_bytes_fn = bool (*)(const char* path, std::string& out);
+
+  // The one slot, set once by the platform layer at init. A function-local
+  // static of an inline function: one instance in the program.
+  inline bundled_bytes_fn& bundled_bytes_reader()
+  {
+    static bundled_bytes_fn fn = nullptr;
+    return fn;
+  }
+
   // Read a whole file into `out`. Kept here so the four hosts stop duplicating
-  // the ifstream dance (they each had their own copy for font loading).
+  // the ifstream dance (they each had their own copy for font loading). It is
+  // also the one choke point every non-image read goes through (fonts,
+  // component JSON, filmstrip sidecars, shader sources), which is why the
+  // bundled-file store is consulted here: the platform's reader is asked
+  // first, and decides itself which names it serves (Android: relative ones),
+  // then the file system. With no reader installed this is the plain read.
   inline bool read_file_bytes(const char* path, std::string& out)
   {
     if (!path || !*path) return false;
+    if (bundled_bytes_fn fn = bundled_bytes_reader()) {
+      if (fn(path, out) && !out.empty()) return true;
+      out.clear();
+    }
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
     out.assign((std::istreambuf_iterator<char>(in)),

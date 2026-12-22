@@ -142,11 +142,13 @@ Remaining:
   requirement, (b) Microsoft ships first-class CMake support for
   Windows App SDK, or (c) a user specifically asks for Fluent
   Design.
-- **WASM host.** WebAssembly target via Canvas-2D backend - see
-  `plans/wasm-host.md`. Deferred; phased path documented.
-- **Other platform ports** (Linux/Wayland, Android, embedded). Playbook
-  in `plans/how-to-port.md`. Linux/X11 and iOS/iPadOS are DONE - iOS ships
-  two hosts plus the `NEUI_API_IOS` extension; see `docs/host-ios.md`.
+- **WASM host.** DONE - WebAssembly target via the Canvas 2D backend,
+  `docs/host-web.md` (design record `plans/wasm-host.md`).
+- **Other platform ports** (Linux/Wayland, embedded). Playbook
+  in `plans/how-to-port.md`. Linux/X11, iOS/iPadOS and Android are DONE -
+  iOS ships two hosts plus the `NEUI_API_IOS` extension (`docs/host-ios.md`);
+  Android the xpl host on HWUI plus `NEUI_API_ANDROID`, verified on an
+  emulator only (`docs/host-android.md`).
   Embedded has an experimental LVGL prototype, paused pending hardware
   (`docs/host-lvgl.md`).
 
@@ -180,6 +182,6 @@ for shipped features lives in `docs/design-notes.md`.
 | `plans/lvgl-port.md` | Feasibility investigation (neui-on-LVGL); superseded by the prototype below. |
 | `plans/lvgl-host-approach-c.md` | Experimental LVGL host: built + evaluated, paused pending target hardware. |
 | `plans/how-to-port.md` | Reference playbook for new platform ports. |
-| `plans/xpl-partial-repaint.md` | P1-P4 implemented on every xpl platform (verified on screen on macOS, Windows, Linux); only tuning (rect cap / merge gap) left. |
+| `plans/xpl-partial-repaint.md` | P1-P4 implemented on every xpl platform (verified on screen on macOS, Windows, Linux; Android / HWUI on the emulator since its Stage 6); only tuning (rect cap / merge gap) left. |
 | `plans/shader-effects.md` | `.nsl` shaders: phases 0-4, 6 and 9 done; phase 7 (Metal, CPU thread pool) only if measured necessary. |
 | `plans/svg-adaption.md` | Design note: SVG-designed knobs as compound layers vs. bitmaps; no implementation proposed. |

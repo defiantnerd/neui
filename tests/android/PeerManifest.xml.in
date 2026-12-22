@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The other app of the Android Stage 7 harness (java/org/neui/test/AppHarness.java):
+     a document provider the system picker lists (java/org/neui/test/peer/PeerDocs.java)
+     and an overlay window that starts a global drag from another app
+     (java/org/neui/test/peer/PeerDragActivity.java). Java only, its own process. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          package="@NEUI_APK_PACKAGE@">
+  <uses-sdk android:minSdkVersion="@NEUI_APK_MIN_SDK@" android:targetSdkVersion="@NEUI_APK_TARGET_SDK@"/>
+  <!-- The drag source is an overlay window (the harness allows it through appops). -->
+  <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+  <application android:label="@NEUI_APK_LABEL@" android:hasCode="true">
+    <provider android:name="org.neui.test.peer.PeerDocs"
+              android:authorities="org.neui.tests.peer.docs"
+              android:exported="true"
+              android:grantUriPermissions="true"
+              android:permission="android.permission.MANAGE_DOCUMENTS">
+      <intent-filter>
+        <action android:name="android.content.action.DOCUMENTS_PROVIDER"/>
+      </intent-filter>
+    </provider>
+    <receiver android:name="org.neui.test.peer.PeerDocs$Reset" android:exported="true"/>
+    <activity android:name="org.neui.test.peer.PeerDragActivity"
+              android:exported="true"
+              android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+  </application>
+</manifest>

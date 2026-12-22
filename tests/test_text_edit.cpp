@@ -221,3 +221,26 @@ TEST_CASE("te_undo / te_redo cycle a sequence of typing edits")
   CHECK(te_redo(t, c, a, h));
   CHECK_EQ(t, std::string("hi"));
 }
+
+// ---------------------------------------------------------------------------
+// A caret kept across a text replaced from outside (widgets->set_text)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("te_clamp_caret: past the end, negative, inside a character")
+{
+  // The xpl INPUTBOX / MULTILINE keep their caret across set_text; one past
+  // the end of a shorter text made the next typed character throw
+  // (std::string::insert out of range).
+  CHECK_EQ(te_clamp_caret("ab", 7), 2);
+  CHECK_EQ(te_clamp_caret("", 3), 0);
+  CHECK_EQ(te_clamp_caret("ab", -1), 0);
+  CHECK_EQ(te_clamp_caret("ab", 1), 1);
+  // "a" + U+00E9 (2 bytes) + "b": offset 2 is inside the e-acute.
+  CHECK_EQ(te_clamp_caret("a\xc3\xa9" "b", 2), 1);
+  CHECK_EQ(te_clamp_caret("a\xc3\xa9" "b", 3), 3);
+  // Typing at the clamped caret no longer throws.
+  std::string t = "xy";
+  int c = te_clamp_caret(t, 9), a = c;
+  CHECK(te_insert_utf8(t, c, a, false, "z", 1, nullptr));
+  CHECK_EQ(t, std::string("xyz"));
+}

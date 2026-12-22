@@ -21,7 +21,7 @@ neui has three composable layers. Decide which you're adding before opening any 
 - **Linux / X11**: new backend (Cairo or Skia) + new xpl platform layer (`platform_linux.cpp`). No native host — Linux has no single "native" toolkit.
 - **Linux / Wayland**: new backend (likely Skia or Cairo) + new xpl platform layer. May share backend with X11.
 - **iOS**: **DONE** - see `docs/host-ios.md`. It went further than this playbook predicted: `backends/cg/` was reused and `platform_ios.mm` written as expected, but a full native UIKit host (`hosts/ios/`) was built as well, so iOS ships two. Worth reading as the most recent worked example of everything below, including the two things this playbook does not cover: a platform-only public interface (`NEUI_API_IOS`, `include/neui/d/ios.h`) and what happens when two hosts for the same platform are linked into one binary (seams must be additive, not assigned).
-- **Android**: new backend (Skia is a natural fit; the AOSP Skia headers are public) + new xpl platform layer with a JNI bridge. Several of the iOS specialities in `NEUI_API_IOS` have direct Android counterparts and are marked as such per entry in `include/neui/d/ios.h` - safe-area insets (`WindowInsets`) should go through the existing portable `NEUI_API_METRICS` seam rather than a new interface.
+- **Android**: **DONE** (xpl host only, on one emulator image so far) - see `docs/host-android.md`, design record `plans/android-host.md`. A new backend (`backends/hwui/`: the hardware-accelerated `android.graphics.Canvas`, reached through a command buffer replayed by one JNI call per frame - the platform's own libskia / libhwui are not NDK libraries, so linking Skia, as an earlier version of this line suggested, is not possible) and a new platform layer (`platform_android.cpp` + `android_main.cpp` + Java glue in `hosts/shared/android/java/`). The worked example for two things this playbook did not foresee: a platform whose UI thread must never wait (the client runs on its own native thread, OS callbacks only queue records, every answer Android wants at once is a pure function or the last posted verdict), and a GPU shader language beside HLSL (`nsl::emit_agsl`, the appended `shader_program_language` backend slot). Its own interface is `NEUI_API_ANDROID` (`include/neui/d/android.h`, seams added, not assigned); safe-area insets go through the portable `NEUI_API_METRICS` seam, as on iOS.
 - **Embedded / framebuffer**: software backend (RGBA buffer writes) + tiny platform layer driving a kernel framebuffer or RTOS GUI service.
 
 If you're only adding a **new backend** on an already-supported platform (e.g. a Skia backend for Windows that swaps out d2d), you don't need to touch the platform layer — only the backend and the per-platform CMake selection.
@@ -190,7 +190,7 @@ void     platform_free_image(uint8_t* pixels);
 - `enable_item / enable_popup`
 - `set_item_text / set_item_shortcut`
 
-Many platforms have no menu strip (iOS, Android, embedded) — on those, follow `platform_null.cpp:55-68` and make every menubar function a no-op.
+Many platforms have no menu strip (iOS, embedded) — on those, follow `platform_null.cpp:55-68` and make every menubar function a no-op. Linux, the web and Android draw the shared in-frame band instead (`platform_menubar_in_frame()` = true).
 
 ### 4.2 What the platform must dispatch into the Session
 
@@ -247,7 +247,7 @@ On Win32 you can forward `wParam` directly. On other platforms, OR the bits manu
 
 **Wheel**: `event.wheel.delta` is a **signed integer "lines" count** (positive = up). Normalise from your platform's raw delta. Win32: divide `WHEEL_DELTA` (120) and multiply by `SPI_GETWHEELSCROLLLINES`. macOS: scrollingDeltaY, with precise scrolling treated as `/16.0` and clamped. Match those for consistent feel.
 
-**Pointer beyond mouse** (touch, pen): there's no separate touch event today. Touch should synthesise as button events with the appropriate modifiers. If the new platform is touch-primary (iOS, Android), map single-finger tap → BUTTON_DOWN/UP/CLICK on the same widget. Long-press → RBUTTON for context menus.
+**Pointer beyond mouse** (touch, pen): there's no separate touch event. Touch synthesises button events with the appropriate modifiers. On a touch-primary platform feed the samples to the portable classifier `hosts/shared/touch_gesture.h` (Tier-1 tested; used by Android): tap → BUTTON_DOWN/UP/CLICK on the same widget, an immediate DOWN for widgets that follow the first pixel, a pan into the shared scroll kinetics, long press → RBUTTON for context menus, double tap → DBLCLICK, cancel → UP without CLICK.
 
 **Coordinate space inside events**: `event.mouse.x` / `event.mouse.y` are **frame-local logical px**. The platform layer must convert from window-client coordinates if those differ.
 
@@ -327,7 +327,7 @@ There is **no clipboard-change listener** to port: the API has no onchange event
 
 If your platform has a system menu bar, implement the 12 `platform_menubar_*` functions. The framework formats accelerator labels itself via `hosts/shared/shortcut_format.h` and passes them appended to the item text after `\t` — the platform just renders them.
 
-If your platform has no system menu bar (iOS, Android, embedded), make every `platform_menubar_*` function a no-op. Clients can still bind `set_shortcut` + `set_menu_cmd` for in-app shortcut routing; the framework converts those to `WM_COMMAND`-equivalent dispatch internally.
+If your platform has no system menu bar and no room for the in-frame band (iOS, embedded), make every `platform_menubar_*` function a no-op (Linux, the web and Android draw the shared in-frame band: `platform_menubar_in_frame()` = true). Clients can still bind `set_shortcut` + `set_menu_cmd` for in-app shortcut routing; the framework converts those to `WM_COMMAND`-equivalent dispatch internally.
 
 **Accelerator dispatch order matters**: in the pump, accelerator translation runs **before** `TranslateMessage` (Win32) so a focused text widget that handles Ctrl+Z via routed commands isn't bypassed. See `platform_win32.cpp:1276` for the canonical placement. On macOS, AppKit handles `keyEquivalent` directly on the `NSMenuItem` — no pump-time intervention needed.
 
@@ -493,6 +493,10 @@ If any step fails, the gotcha checklist in §13 is the first place to look.
 | Platform without blocking (web) | `hosts/crossplatform/platform_web.cpp` | Queue-only OS handlers, a suspending wait, nested loops by stack switching, post-dispatch verdicts, a service loop for clients without `run()`. |
 | Backend over a retained 2D API | `backends/canvas2d/canvas2d_backend.cpp` | Canvas 2D through `EM_JS`; keeps pixels between frames (cheap partial repaint); gradient extend modes by stop expansion. |
 | Painted message box | `hosts/shared/message_box_painted.h` | A neui-drawn `message_box` for a platform with no native dialog (Linux, web). |
+| Platform whose UI thread never waits (Android) | `hosts/crossplatform/platform_android.cpp`, `android_main.cpp`, `hosts/shared/android/java/org/neui/` | The client's `main` on a native thread; OS callbacks only queue records keyed by frame id; `ALooper` + `AChoreographer` loop with nested modals; answers the OS wants at once from pure functions (`hosts/shared/android/input_android.h`). |
+| Backend over a retained-mode GPU API | `backends/hwui/hwui_backend.cpp` + `NeuiRenderer.java` / `NeuiSurfaceTarget.java` | A command buffer replayed by one JNI call; partial repaint as patch nodes over a base node (`hosts/shared/android/patch_pool_android.h`); software fallback through the same replay. |
+| Touch | `hosts/shared/touch_gesture.h` | The portable touch classifier (tap / pan / long press / double tap / cancel), Tier-1 tested. |
+| IME without waiting on the UI thread | `hosts/shared/android/ime_android.h` + `NeuiInputConnection.java` | A mirror the IME edits, state records, an epoch per neui-side change, one planner (Tier-1 tested). |
 
 ---
 

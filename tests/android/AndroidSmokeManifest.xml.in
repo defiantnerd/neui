@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The platform harness (java/org/neui/test/AndroidSmoke.java): Java only,
+     run as an Instrumentation of an example APK, in that APK's process. Both
+     APKs carry the build's debug key, which instrumenting another package
+     requires. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          package="@NEUI_APK_PACKAGE@">
+  <uses-sdk android:minSdkVersion="@NEUI_APK_MIN_SDK@" android:targetSdkVersion="@NEUI_APK_TARGET_SDK@"/>
+  <application android:label="@NEUI_APK_LABEL@" android:hasCode="true"/>
+  <instrumentation android:name="org.neui.test.AndroidSmoke"
+                   android:targetPackage="@NEUI_ANDROID_SMOKE_TARGET@"/>
+</manifest>

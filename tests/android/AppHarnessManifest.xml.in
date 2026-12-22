@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Stage 7 harness (java/org/neui/test/AppHarness.java): Java only, run as an
+     Instrumentation of the test-only client APK (app_client.cpp), in that APK's
+     process. Both APKs carry the build's debug key, which instrumenting another
+     package requires. The provider and the drag source it uses are another app
+     (PeerManifest.xml.in). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          package="@NEUI_APK_PACKAGE@">
+  <uses-sdk android:minSdkVersion="@NEUI_APK_MIN_SDK@" android:targetSdkVersion="@NEUI_APK_TARGET_SDK@"/>
+  <application android:label="@NEUI_APK_LABEL@" android:hasCode="true"/>
+  <instrumentation android:name="org.neui.test.AppHarness"
+                   android:targetPackage="org.neui.tests.app_client"/>
+</manifest>

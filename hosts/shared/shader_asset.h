@@ -25,6 +25,9 @@
 #include <neui/d/shader.h>
 
 #include "../../src/shader/nsl.h"
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 #include "anim_clock.h"
 
 namespace neui_detail
@@ -272,9 +275,22 @@ namespace neui_detail
       auto it = _gpu.find(sa.uid);
       if (it != _gpu.end()) return it->second;
       void* prog = nullptr;
-      const std::string src = neui::nsl::emit_hlsl(*sa.program);
+      // The language the backend compiles (a backend from before the slot:
+      // HLSL for D2D); one it does not name has no GPU form here.
+      const int lang =
+        backend->shader_program_language ? backend->shader_program_language() : NEUI_SHADER_LANG_HLSL_D2D;
+      const std::string src = lang == NEUI_SHADER_LANG_HLSL_D2D ? neui::nsl::emit_hlsl(*sa.program)
+                            : lang == NEUI_SHADER_LANG_AGSL     ? neui::nsl::emit_agsl(*sa.program)
+                                                                : std::string();
+#if defined(__ANDROID__)
+      // Why a shader draws on the CPU, once per shader (the result is kept
+      // below): a skin author sees it in logcat, tag neui.
+      if (lang == NEUI_SHADER_LANG_AGSL && src.empty())
+        __android_log_print(ANDROID_LOG_INFO, "neui", "shader %llu runs on the CPU: %s",
+                            static_cast<unsigned long long>(sa.uid), neui::nsl::agsl_cpu_reason(*sa.program).c_str());
+#endif
       if (!src.empty())
-        prog = backend->create_shader_program(NEUI_SHADER_LANG_HLSL_D2D, src.data(), src.size());
+        prog = backend->create_shader_program(lang, src.data(), src.size());
       _gpu.emplace(sa.uid, prog);
       return prog;
     }

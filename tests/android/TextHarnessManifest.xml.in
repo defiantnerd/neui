@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The text-input harness (java/org/neui/test/TextHarness.java): run as an
+     Instrumentation of the test-only client APK (text_client.cpp), in that
+     APK's process. Both APKs carry the build's debug key, which instrumenting
+     another package requires. The APK also carries a scripted input method
+     (java/org/neui/test/ScriptIme.java), which runs in this package's own
+     process: the harness selects it, drives it by broadcast and restores the
+     previous input method afterwards. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          package="@NEUI_APK_PACKAGE@">
+  <uses-sdk android:minSdkVersion="@NEUI_APK_MIN_SDK@" android:targetSdkVersion="@NEUI_APK_TARGET_SDK@"/>
+  <application android:label="@NEUI_APK_LABEL@" android:hasCode="true">
+    <service android:name="org.neui.test.ScriptIme"
+             android:label="neui script IME"
+             android:permission="android.permission.BIND_INPUT_METHOD"
+             android:exported="true">
+      <intent-filter>
+        <action android:name="android.view.InputMethod"/>
+      </intent-filter>
+      <meta-data android:name="android.view.im" android:resource="@xml/method"/>
+    </service>
+  </application>
+  <instrumentation android:name="org.neui.test.TextHarness"
+                   android:targetPackage="org.neui.tests.text_client"/>
+</manifest>

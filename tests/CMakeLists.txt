@@ -52,6 +52,13 @@ add_executable(neui_tests
   test_anim_clock.cpp
   test_paint_pacer.cpp
   test_keys_web.cpp
+  test_keys_android.cpp
+  test_input_android.cpp
+  test_dialog_android.cpp
+  test_ime_android.cpp
+  test_patch_pool_android.cpp
+  test_android_api.cpp
+  test_touch_gesture.cpp
   # mujson lives in the core lib, but the suite links no library, so its TU is
   # compiled directly into the test executable (same pattern as the *.cpp above).
   ${PROJECT_SOURCE_DIR}/src/mujson.cpp)
@@ -68,6 +75,9 @@ target_compile_features(neui_tests PRIVATE cxx_std_17)
 # The QR encoder comes along because the compound paint walk
 # (widget_paint_compound.h, test_shader_layer.cpp) has a QR layer.
 target_link_libraries(neui_tests PRIVATE neui-shader neui-qrcodegen)
+if(ANDROID)
+  target_link_libraries(neui_tests PRIVATE log)   # shader_asset.h logs why a shader stays on the CPU
+endif()
 
 # iOS: the suite is a console-style program, but iOS only installs/launches app
 # bundles - give it a deterministic bundle id so CI can install it on a booted
@@ -518,11 +528,357 @@ if(EMSCRIPTEN)
   target_link_libraries(neui_canvas2d_smoke PRIVATE neui-backend-canvas2d)
 endif()
 
+# The Android input harness packs a generated test font
+# (tests/android/make_test_font.py -> tests/android/assets/fonts/NeuiTestFont.ttf).
+# Host-side, on every platform with Python 3: the script must still produce the
+# checked-in bytes. Without an interpreter the test is not registered.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_FOUND)
+  add_test(NAME neui_test_font_generator
+           COMMAND "${CMAKE_COMMAND}"
+                   "-DPYTHON=${Python3_EXECUTABLE}"
+                   "-DSCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/android/make_test_font.py"
+                   "-DREF=${CMAKE_CURRENT_SOURCE_DIR}/android/assets/fonts/NeuiTestFont.ttf"
+                   "-DOUT=${CMAKE_CURRENT_BINARY_DIR}/neui_test_font_generated.ttf"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/android/check_test_font.cmake")
+  set_tests_properties(neui_test_font_generator PROPERTIES TIMEOUT 60)
+else()
+  message(STATUS "neui: no Python 3 interpreter, neui_test_font_generator not registered")
+endif()
+
+# Android-only: the HWUI backend's smoke test (the twin of neui_cairo_smoke
+# below) and the platform harness. Both need the Android framework, so each is
+# an APK run as an Instrumentation by tests/android/instrument_run.sh, which
+# installs it on the attached device or emulator and turns the result into an
+# exit status - so `ctest` on an Android build runs them like neui_tests.
+if(ANDROID)
+  add_library(neui_hwui_smoke SHARED hwui_backend_smoke.cpp)
+  target_include_directories(neui_hwui_smoke PRIVATE ${PROJECT_SOURCE_DIR}/include)
+  target_compile_features(neui_hwui_smoke PRIVATE cxx_std_17)
+  target_link_libraries(neui_hwui_smoke PRIVATE neui-backend-hwui log)
+  neui_android_apk(neui_hwui_smoke LIBRARY neui_hwui_smoke
+    PACKAGE org.neui.tests.hwui_smoke
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/HwuiSmokeManifest.xml.in"
+    JAVA_SOURCES android/java/org/neui/test/HwuiSmoke.java)
+  if(CMAKE_HOST_UNIX)
+    add_test(NAME neui_hwui_smoke
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
+                     org.neui.tests.hwui_smoke/org.neui.test.HwuiSmoke
+                     "${CMAKE_BINARY_DIR}/apk/neui_hwui_smoke/neui_hwui_smoke.apk")
+    set_tests_properties(neui_hwui_smoke PROPERTIES TIMEOUT 120)
+  endif()
+
+  # GPU shaders (Stage 8): AGSL through the HWUI backend vs the CPU executor,
+  # read back from an ImageReader the frame's HardwareRenderer draws into.
+  add_library(neui_shader_gpu_smoke SHARED shader_gpu_smoke_android.cpp)
+  target_include_directories(neui_shader_gpu_smoke PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src
+                             ${PROJECT_SOURCE_DIR}/hosts/shared)
+  target_compile_features(neui_shader_gpu_smoke PRIVATE cxx_std_17)
+  target_link_libraries(neui_shader_gpu_smoke PRIVATE neui-backend-hwui neui-shader log)
+  neui_android_apk(neui_shader_gpu_smoke LIBRARY neui_shader_gpu_smoke
+    PACKAGE org.neui.tests.shader_gpu_smoke
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/ShaderGpuSmokeManifest.xml.in"
+    JAVA_SOURCES android/java/org/neui/test/ShaderGpuSmoke.java android/java/org/neui/ShaderSmokeSurface.java)
+  if(CMAKE_HOST_UNIX)
+    # ON: the GPU-against-CPU pixel rows are printed, not asserted - for a GPU
+    # whose exactness was never measured (CI's software-rendered emulator).
+    # Never on by default; the run says so at its start.
+    option(NEUI_ANDROID_SHADER_SMOKE_REPORT_ONLY
+           "neui_shader_gpu_smoke_android: report GPU pixel differences instead of failing" OFF)
+    set(neui_smoke_args "")
+    if(NEUI_ANDROID_SHADER_SMOKE_REPORT_ONLY)
+      set(neui_smoke_args -- -e report_only 1)
+    endif()
+    add_test(NAME neui_shader_gpu_smoke_android
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
+                     org.neui.tests.shader_gpu_smoke/org.neui.test.ShaderGpuSmoke
+                     "${CMAKE_BINARY_DIR}/apk/neui_shader_gpu_smoke/neui_shader_gpu_smoke.apk" ${neui_smoke_args})
+    set_tests_properties(neui_shader_gpu_smoke_android PROPERTIES TIMEOUT 300)
+  endif()
+
+  # The app quitting by itself and relaunched right after: a test-only client
+  # (tests/android/quit_client.cpp) and a script that watches the processes.
+  add_library(neui_quit_client SHARED android/quit_client.cpp)
+  target_link_libraries(neui_quit_client PRIVATE neui neui-xplhost)
+  target_link_options(neui_quit_client PRIVATE "-Wl,-u,JNI_OnLoad")
+  neui_android_apk(neui_quit_client LIBRARY neui_quit_client PACKAGE org.neui.tests.quit_client)
+  if(CMAKE_HOST_UNIX)
+    add_test(NAME neui_quit_relaunch
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/quit_relaunch.sh"
+                     "${CMAKE_BINARY_DIR}/apk/neui_quit_client/neui_quit_client.apk")
+    set_tests_properties(neui_quit_relaunch PROPERTIES RUN_SERIAL ON TIMEOUT 180)
+  endif()
+
+  # The input harness (Stage 3): a test-only client with one widget of each
+  # kind the harness drives (tests/android/input_client.cpp), logging what neui
+  # delivers, and an Instrumentation that injects real input and changes the
+  # system around it (InputHarness.java); run once under run() and once with
+  # the client's own pump_once loop. Back's accepted close ends the process,
+  # which only a script can watch (back_quit.sh).
+  add_library(neui_input_client SHARED android/input_client.cpp)
+  target_link_libraries(neui_input_client PRIVATE neui neui-xplhost log)
+  target_link_options(neui_input_client PRIVATE "-Wl,-u,JNI_OnLoad")
+  neui_android_apk(neui_input_client LIBRARY neui_input_client PACKAGE org.neui.tests.input_client
+    ASSETS "examples/myimage.png|myimage.png" "examples/myimage@2x.png|myimage@2x.png"
+           "tests/android/assets/fonts/NeuiTestFont.ttf|fonts/NeuiTestFont.ttf")
+  neui_android_apk(neui_input_harness NO_GLUE
+    PACKAGE org.neui.tests.input_harness
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/InputHarnessManifest.xml.in"
+    JAVA_SOURCES android/java/org/neui/test/InputHarness.java)
+  if(CMAKE_HOST_UNIX)
+    foreach(mode run pump)
+      add_test(NAME neui_android_input_${mode}
+               COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
+                       org.neui.tests.input_harness/org.neui.test.InputHarness
+                       "${CMAKE_BINARY_DIR}/apk/neui_input_client/neui_input_client.apk"
+                       "${CMAKE_BINARY_DIR}/apk/neui_input_harness/neui_input_harness.apk"
+                       -- -e mode ${mode})
+      # It turns the screen, switches night mode and font scale: never
+      # alongside another test that looks at the screen.
+      set_tests_properties(neui_android_input_${mode} PROPERTIES RUN_SERIAL ON TIMEOUT 300)
+    endforeach()
+    add_test(NAME neui_android_back
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/back_quit.sh"
+                     "${CMAKE_BINARY_DIR}/apk/neui_input_client/neui_input_client.apk")
+    set_tests_properties(neui_android_back PROPERTIES RUN_SERIAL ON TIMEOUT 120)
+    # The client closes its own window from a CLICK and from a menu item, by
+    # touch and by mouse: the frame goes away inside the dispatch.
+    add_test(NAME neui_android_close_from_handler
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/close_from_handler.sh"
+                     "${CMAKE_BINARY_DIR}/apk/neui_input_client/neui_input_client.apk")
+    set_tests_properties(neui_android_close_from_handler PROPERTIES RUN_SERIAL ON TIMEOUT 180)
+  endif()
+
+  # The blocking-UI harness (Stage 4): a test-only client with a modal and a
+  # non-modal DIALOG, message boxes, popup menus and a knob
+  # (tests/android/dialog_client.cpp), and an Instrumentation that drives them
+  # and asks Android about the windows (DialogHarness.java). The cases whose
+  # end is the process exiting (the owner destroyed from its dialog) are a
+  # script (dialog_close.sh).
+  add_library(neui_dialog_client SHARED android/dialog_client.cpp)
+  target_link_libraries(neui_dialog_client PRIVATE neui neui-xplhost log)
+  target_link_options(neui_dialog_client PRIVATE "-Wl,-u,JNI_OnLoad")
+  neui_android_apk(neui_dialog_client LIBRARY neui_dialog_client PACKAGE org.neui.tests.dialog_client)
+  neui_android_apk(neui_dialog_harness NO_GLUE
+    PACKAGE org.neui.tests.dialog_harness
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/DialogHarnessManifest.xml.in"
+    JAVA_SOURCES android/java/org/neui/test/DialogHarness.java)
+  if(CMAKE_HOST_UNIX)
+    foreach(mode run pump)
+      add_test(NAME neui_android_dialog_${mode}
+               COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
+                       org.neui.tests.dialog_harness/org.neui.test.DialogHarness
+                       "${CMAKE_BINARY_DIR}/apk/neui_dialog_client/neui_dialog_client.apk"
+                       "${CMAKE_BINARY_DIR}/apk/neui_dialog_harness/neui_dialog_harness.apk"
+                       -- -e mode ${mode})
+      # It turns the screen and leaves the app: never alongside another test
+      # that looks at the screen.
+      set_tests_properties(neui_android_dialog_${mode} PROPERTIES RUN_SERIAL ON TIMEOUT 420)
+    endforeach()
+    add_test(NAME neui_android_dialog_close
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/dialog_close.sh"
+                     "${CMAKE_BINARY_DIR}/apk/neui_dialog_client/neui_dialog_client.apk")
+    set_tests_properties(neui_android_dialog_close PROPERTIES RUN_SERIAL ON TIMEOUT 180)
+  endif()
+
+  # The text-input harness (Stage 5): a test-only client with text fields of
+  # every kind, a read-only field, an editable GRID and a modal DIALOG with a
+  # field (tests/android/text_client.cpp), an Instrumentation that drives it
+  # and asks Android about the keyboard and the clipboard (TextHarness.java),
+  # and a scripted input method in the harness APK (ScriptIme.java, with the
+  # method.xml resource an IME needs) that the harness selects for the run.
+  add_library(neui_text_client SHARED android/text_client.cpp)
+  target_link_libraries(neui_text_client PRIVATE neui neui-xplhost log)
+  target_link_options(neui_text_client PRIVATE "-Wl,-u,JNI_OnLoad")
+  neui_android_apk(neui_text_client LIBRARY neui_text_client PACKAGE org.neui.tests.text_client)
+  neui_android_apk(neui_text_harness NO_GLUE
+    PACKAGE org.neui.tests.text_harness
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/TextHarnessManifest.xml.in"
+    RES android/res
+    JAVA_SOURCES android/java/org/neui/test/TextHarness.java android/java/org/neui/test/ScriptIme.java)
+  if(CMAKE_HOST_UNIX)
+    add_test(NAME neui_android_text
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
+                     org.neui.tests.text_harness/org.neui.test.TextHarness
+                     "${CMAKE_BINARY_DIR}/apk/neui_text_client/neui_text_client.apk"
+                     "${CMAKE_BINARY_DIR}/apk/neui_text_harness/neui_text_harness.apk")
+    # It turns the screen, switches the input method and leaves the app:
+    # never alongside another test that looks at the screen.
+    set_tests_properties(neui_android_text PROPERTIES RUN_SERIAL ON TIMEOUT 420)
+  endif()
+
+  # The Stage 7 harness: a test-only client using NEUI_API_ANDROID, the file
+  # dialogs and drag and drop (tests/android/app_client.cpp), an Instrumentation
+  # that drives it and asks Android (AppHarness.java), and another app with a
+  # document provider and a drag source (PeerManifest.xml.in). The keyboard
+  # check borrows the text harness's scripted input method, so that APK is
+  # installed too. The session ending under an open picker ends the process:
+  # a script (files_end.sh).
+  add_library(neui_app_client SHARED android/app_client.cpp)
+  target_link_libraries(neui_app_client PRIVATE neui neui-xplhost log)
+  target_link_options(neui_app_client PRIVATE "-Wl,-u,JNI_OnLoad")
+  neui_android_apk(neui_app_client LIBRARY neui_app_client PACKAGE org.neui.tests.app_client)
+  neui_android_apk(neui_app_harness NO_GLUE
+    PACKAGE org.neui.tests.app_harness
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/AppHarnessManifest.xml.in"
+    JAVA_SOURCES android/java/org/neui/test/AppHarness.java)
+  neui_android_apk(neui_test_peer NO_GLUE
+    PACKAGE org.neui.tests.peer
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/PeerManifest.xml.in"
+    JAVA_SOURCES android/java/org/neui/test/peer/PeerDocs.java
+                 android/java/org/neui/test/peer/PeerDragActivity.java)
+  if(CMAKE_HOST_UNIX)
+    add_test(NAME neui_android_app
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
+                     org.neui.tests.app_harness/org.neui.test.AppHarness
+                     "${CMAKE_BINARY_DIR}/apk/neui_app_client/neui_app_client.apk"
+                     "${CMAKE_BINARY_DIR}/apk/neui_app_harness/neui_app_harness.apk"
+                     "${CMAKE_BINARY_DIR}/apk/neui_test_peer/neui_test_peer.apk"
+                     "${CMAKE_BINARY_DIR}/apk/neui_text_harness/neui_text_harness.apk")
+    # It turns the screen, switches the input method, opens the system's
+    # document picker and drags across apps: never alongside another test that
+    # looks at the screen.
+    set_tests_properties(neui_android_app PROPERTIES RUN_SERIAL ON TIMEOUT 420)
+    add_test(NAME neui_android_files_end
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/files_end.sh"
+                     "${CMAKE_BINARY_DIR}/apk/neui_app_client/neui_app_client.apk"
+                     "${CMAKE_BINARY_DIR}/apk/neui_test_peer/neui_test_peer.apk")
+    set_tests_properties(neui_android_files_end PROPERTIES RUN_SERIAL ON TIMEOUT 180)
+  endif()
+
+  # The partial-repaint harness (Stage 6): a test-only client whose widgets
+  # paint only from values the harness sets (tests/android/repaint_client.cpp),
+  # and an Instrumentation that compares every partial frame with a full
+  # repaint of the same state by PixelCopy (RepaintHarness.java) - on the GPU,
+  # in software, and with NEUI_DEBUG_FULL_REPAINT=1 against the GPU run's
+  # images.
+  add_library(neui_repaint_client SHARED android/repaint_client.cpp)
+  target_link_libraries(neui_repaint_client PRIVATE neui neui-xplhost log)
+  target_link_options(neui_repaint_client PRIVATE "-Wl,-u,JNI_OnLoad")
+  # The harness runs in this client's process and keeps several surface-sized
+  # bitmaps (10 MB each at 1080x2400): the default manifest plus largeHeap, or
+  # an image with a 16 MB growth limit (CI's API 29 x86_64 one) throws
+  # OutOfMemoryError at the first comparison.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NEUI_ANDROID_DEFAULT_MANIFEST}")
+  file(READ "${NEUI_ANDROID_DEFAULT_MANIFEST}" _neui_repaint_manifest)
+  string(REPLACE "android:hasCode=\"true\"" "android:hasCode=\"true\"\n               android:largeHeap=\"true\""
+         _neui_repaint_manifest "${_neui_repaint_manifest}")
+  if(NOT _neui_repaint_manifest MATCHES "largeHeap")
+    message(FATAL_ERROR "the repaint client's manifest: no android:hasCode attribute to put largeHeap after")
+  endif()
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/RepaintClientManifest.xml.in" "${_neui_repaint_manifest}")
+  neui_android_apk(neui_repaint_client LIBRARY neui_repaint_client PACKAGE org.neui.tests.repaint_client
+    MANIFEST "${CMAKE_CURRENT_BINARY_DIR}/RepaintClientManifest.xml.in")
+  neui_android_apk(neui_repaint_harness NO_GLUE
+    PACKAGE org.neui.tests.repaint_harness
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/RepaintHarnessManifest.xml.in"
+    JAVA_SOURCES android/java/org/neui/test/RepaintHarness.java)
+  if(CMAKE_HOST_UNIX)
+    # ON: on a software GPU (SwiftShader) the GPU run prints its pixel
+    # comparisons instead of asserting them; the structural checks and the
+    # software run, which is exact, still assert. For CI's API 36 image, where
+    # the software GPU renders the same tree differently from frame to frame.
+    # Never on by default; the run says so at its start. No effect on a real GPU.
+    option(NEUI_ANDROID_REPAINT_GPU_REPORT_ONLY
+           "neui_android_repaint_gpu: report GPU pixel differences on a software GPU instead of failing" OFF)
+    foreach(mode gpu software fullrepaint)
+      set(neui_repaint_args "")
+      if(NEUI_ANDROID_REPAINT_GPU_REPORT_ONLY AND mode STREQUAL "gpu")
+        set(neui_repaint_args -e gpu_pixels report)
+      endif()
+      add_test(NAME neui_android_repaint_${mode}
+               COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
+                       org.neui.tests.repaint_harness/org.neui.test.RepaintHarness
+                       "${CMAKE_BINARY_DIR}/apk/neui_repaint_client/neui_repaint_client.apk"
+                       "${CMAKE_BINARY_DIR}/apk/neui_repaint_harness/neui_repaint_harness.apk"
+                       -- -e mode ${mode} ${neui_repaint_args})
+      # It turns the screen and changes the font scale and the density:
+      # never alongside another test that looks at the screen.
+      set_tests_properties(neui_android_repaint_${mode} PROPERTIES RUN_SERIAL ON TIMEOUT 420)
+    endforeach()
+    # The full-repaint run compares with the images of the GPU run.
+    set_tests_properties(neui_android_repaint_fullrepaint PROPERTIES DEPENDS neui_android_repaint_gpu)
+  endif()
+
+  # The platform harness drives neui_path_example on the device's screen
+  # (PixelCopy, the screen, gfxinfo, Home + return, rotation). The expected
+  # pixels are the example's own colours in dp: the even-odd ring's hole and
+  # band, the inside of the leaf, and the canvas.
+  if(NEUI_BUILD_EXAMPLES)
+    set(NEUI_ANDROID_SMOKE_TARGET "${NEUI_ANDROID_PACKAGE_PREFIX}.neui_path_example")
+    neui_android_apk(neui_android_smoke NO_GLUE
+      PACKAGE org.neui.tests.android_smoke
+      MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/android/AndroidSmokeManifest.xml.in"
+      JAVA_SOURCES android/java/org/neui/test/AndroidSmoke.java)
+    if(CMAKE_HOST_UNIX)
+      add_test(NAME neui_android_smoke
+               COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/instrument_run.sh"
+                       org.neui.tests.android_smoke/org.neui.test.AndroidSmoke
+                       "${CMAKE_BINARY_DIR}/apk/neui_path_example/neui_path_example.apk"
+                       "${CMAKE_BINARY_DIR}/apk/neui_android_smoke/neui_android_smoke.apk"
+                       -- -e expect "300,90,FF1E232B/300,49,FFF59E4E/80,90,FF4E9CF5/200,200,FF1E232B")
+      # It turns the screen: never alongside another test that looks at it.
+      set_tests_properties(neui_android_smoke PROPERTIES RUN_SERIAL ON TIMEOUT 180)
+      # neui_example's About dialog (Stage 4): open, OK, reopen, Back.
+      add_test(NAME neui_android_about
+               COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/android/about_dialog.sh"
+                       "${CMAKE_BINARY_DIR}/apk/neui_example/neui_example.apk")
+      set_tests_properties(neui_android_about PROPERTIES RUN_SERIAL ON TIMEOUT 120)
+    endif()
+  endif()
+
+  # neui_android_apk() called from a project that pulls neui in with
+  # add_subdirectory(): configure-only (tests/android/subproject/), host side.
+  # It passes the NDK's toolchain file on; a build configured without one
+  # (CMake's own Android support) skips it rather than configure the
+  # subproject for the host.
+  if(NEUI_ANDROID_JAR AND NOT CMAKE_TOOLCHAIN_FILE)
+    message(STATUS "neui: neui_android_subproject_configure not registered "
+                   "(no CMAKE_TOOLCHAIN_FILE to hand to the subproject)")
+  elseif(NEUI_ANDROID_JAR)
+    get_filename_component(neui_sdk_dir "${NEUI_ANDROID_JAR}" DIRECTORY)
+    get_filename_component(neui_sdk_dir "${neui_sdk_dir}" DIRECTORY)
+    get_filename_component(neui_sdk_dir "${neui_sdk_dir}" DIRECTORY)
+    add_test(NAME neui_android_subproject_configure
+             COMMAND ${CMAKE_COMMAND} -S "${CMAKE_CURRENT_SOURCE_DIR}/android/subproject"
+                     -B "${CMAKE_CURRENT_BINARY_DIR}/subproject" -G "${CMAKE_GENERATOR}"
+                     "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}" "-DANDROID_ABI=${ANDROID_ABI}"
+                     "-DANDROID_PLATFORM=${ANDROID_PLATFORM}" "-DANDROID_STL=${ANDROID_STL}"
+                     "-DNEUI_SOURCE_DIR=${PROJECT_SOURCE_DIR}" "-DNEUI_ANDROID_SDK=${neui_sdk_dir}"
+                     "-DNEUI_ANDROID_COMPILE_SDK=${NEUI_ANDROID_API}")
+    set_tests_properties(neui_android_subproject_configure PROPERTIES TIMEOUT 120
+                         PASS_REGULAR_EXPRESSION "subproject_app_apk configured")
+  endif()
+
+  # The timeouts above are about 3-4 times what a run takes on an arm64
+  # emulator on an Apple-silicon Mac. A slower device (CI's x86_64 emulator
+  # with software GL) scales them all: a ctest timeout is a SIGKILL, which
+  # skips instrument_run.sh's restore of the device settings.
+  set(NEUI_ANDROID_TEST_TIMEOUT_SCALE 1 CACHE STRING
+      "Whole-number factor applied to the TIMEOUT of every Android device test (not the host-side ones)")
+  if(NOT NEUI_ANDROID_TEST_TIMEOUT_SCALE MATCHES "^[1-9][0-9]*$")
+    message(FATAL_ERROR "NEUI_ANDROID_TEST_TIMEOUT_SCALE must be a whole number >= 1, not "
+                        "'${NEUI_ANDROID_TEST_TIMEOUT_SCALE}'")
+  endif()
+  if(NOT NEUI_ANDROID_TEST_TIMEOUT_SCALE EQUAL 1)
+    get_property(neui_android_tests DIRECTORY PROPERTY TESTS)
+    # Host-side checks run on this machine, not on the device: not scaled.
+    list(REMOVE_ITEM neui_android_tests neui_test_font_generator neui_android_subproject_configure)
+    foreach(t IN LISTS neui_android_tests)
+      get_test_property(${t} TIMEOUT to)
+      if(to)
+        math(EXPR to "${to} * ${NEUI_ANDROID_TEST_TIMEOUT_SCALE}")
+        set_tests_properties(${t} PROPERTIES TIMEOUT ${to})
+      endif()
+    endforeach()
+  endif()
+endif()
+
 # Linux-only: Cairo software backend offscreen smoke test. Unlike neui_tests
 # this links a real backend (neui-backend-cairo), so it is gated to the
 # platforms where that backend is built (Emscripten sets UNIX too, but has
-# neither Cairo nor X11).
-if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
+# neither Cairo nor X11, and the same goes for the Android NDK).
+if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND NOT ANDROID)
   add_executable(neui_cairo_smoke cairo_backend_smoke.cpp)
   target_include_directories(neui_cairo_smoke PRIVATE ${PROJECT_SOURCE_DIR}/include)
   target_compile_features(neui_cairo_smoke PRIVATE cxx_std_17)

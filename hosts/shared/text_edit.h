@@ -77,6 +77,18 @@ namespace neui_detail
     return 4;
   }
 
+  // A caret / anchor byte offset made valid for `s`: inside [0, size] and on a
+  // character boundary (back to the character's start). For a caret kept
+  // across a text that was replaced from outside (widgets->set_text).
+  inline int te_clamp_caret(const std::string& s, int pos)
+  {
+    const int n = (int)s.size();
+    if (pos > n) pos = n;
+    if (pos < 0) pos = 0;
+    while (pos > 0 && pos < n && ((unsigned char)s[(size_t)pos] & 0xC0) == 0x80) --pos;
+    return pos;
+  }
+
   // ---- Word boundaries ----------------------------------------------------
 
   // A "word byte" is alphanumeric ASCII, underscore, or any byte with the high

@@ -23,8 +23,8 @@ colour.
   its samplers (§5.5). There is no state kept between pixels or frames, and
   there are no side effects.
 - On the CPU, the pixels are bit-identical on every platform and compiler.
-- On Windows (Direct2D), live shaders run on the GPU by default, within a
-  small tolerance of the CPU result (§7.7).
+- On Windows (Direct2D) and Android 13+, live shaders run on the GPU by
+  default, within a small tolerance of the CPU result (§7.7).
 
 Shaders are an **optional** host interface. `get_interface(sess,
 NEUI_API_SHADER)` returns NULL on the null platform, the LVGL host and
@@ -725,14 +725,43 @@ case NEUI_EVENT_WIDGET_PAINT:
 
 ### 7.7 GPU, and exact pixels
 
-- **Where it runs:** on Windows, the live paths (the SHADER layer and `draw`)
-  run on the GPU when the layer sits on the device grid (no rotation, and
-  `resolution` 1).
-- **Fidelity:** within 2/255 per channel of the CPU on 99.9% of pixels. A
-  pixel exactly on a hard edge (`step`, a comparison, `floor`) can land on the
-  other side.
-- **Compile delay:** the GPU form compiles in the background. Until it is
-  ready, the CPU draws.
+- **Where it runs:** on Windows and on Android 13+, the live paths (the
+  SHADER layer and `draw`) run on the GPU when the layer sits on the device
+  grid (no rotation, and `resolution` 1). Bakes always run on the CPU.
+- **Fidelity, Windows (Direct2D):** within 2/255 per channel of the CPU on
+  99.9% of pixels. A pixel exactly on a hard edge (`step`, a comparison,
+  `floor`) can land on the other side.
+- **Fidelity, Android:** bit-exact with the CPU on the emulator (the only GPU
+  measured), NaN and infinity cases included - as far as tested: the probe
+  rows and generated expressions of the device smoke; another GPU's compiler
+  may fold an expression against NaN or infinity that the emulator's does
+  not. Not exact: values that pass
+  through the denormal range (below about 1.2e-38; the GPU flushes them to
+  zero), and division / square root with operands beyond 1e30 or below 1e-20,
+  where the GPU's own operation is used (last bits).
+- **Compile delay, Windows:** the GPU form compiles in the background. Until
+  it is ready, the CPU draws.
+- **Compile delay, Android:** the system compiles a shader on its render
+  thread inside the first frame that draws it - a stall of that frame, once
+  per shader text (the device keeps a shader cache across launches). neui
+  predicts that compile and keeps a shader on the CPU when it would take
+  longer than about a quarter of a second on the emulator (every shape
+  measured under the limit compiled within 250 ms there; above it a shader
+  can take seconds). logcat, tag `neui`, says which shader runs on the CPU
+  and why. Rules of thumb for what fits, measured one kind of line at a time:
+  about 290 lines of `+ - *`, 45 comparisons with a select, 35 `min` / `max`
+  pairs, 15-20 divisions, square roots or `sin` / `cos`, 10 `exp2` / `exp` /
+  `pow`, 5 `log2` / `log` / `atan`, one linear-filtered `texture2D` of one
+  channel or three nearest ones; a mix spends from the same budget.
+  `floor` is cheap; a negation or an `abs` costs about what an addition does
+  (each goes through the same barrier). Shaders that use `neui_noise` /
+  `neui_hash` always run on the CPU on Android (it has no integer
+  operations).
+- **NaN and division by zero:** the CPU follows IEEE (§10 of the spec; a
+  NaN colour component comes out as 0). If a shader can produce NaN or
+  infinity and must look the same everywhere, guard the operand rather than
+  relying on it: `sqrt(max(x, 0.0))`, `x / max(y, 1e-6)`, `pow(abs(x), y)`,
+  `acos(clamp(u, -1.0, 1.0))`.
 - **Forcing the CPU:** when exact pixels matter more than speed, use
   `#pragma neui cpu_only` in the shader, or `set_gpu(sess, false)` for a whole
   session.
@@ -846,8 +875,9 @@ How to keep it cheap:
   a loop multiplies its body.
 - **Move work to uniforms.** Anything that does not depend on `p` runs once
   per draw (§4.1).
-- **Size effects for the CPU.** macOS, iOS and Linux always run shaders on
-  the CPU. The Windows GPU path buys headroom, not a different look.
+- **Size effects for the CPU.** macOS, iOS, Linux and the web always run
+  shaders on the CPU, and Android below 13 or for a shader it keeps there.
+  The Windows and Android GPU paths buy headroom, not a different look.
 - **Sample instead of computing** what does not depend on the inputs: a
   baked noise tile, a palette, a normal map. Each sample costs about 80
   operations, so many-tap effects (blurs) belong in a bake.

@@ -40,9 +40,10 @@ extern "C" {
 // TWO BACKINGS, ONE API. Where the platform has owned top-level windows
 // (win32 / macOS / X11) the host backs the surface with a real, borderless,
 // non-activating window owned by the anchor's frame - so it may extend past the
-// editor and over the DAW. Where the platform cannot (iOS, WASM/canvas, LVGL,
-// null) the host backs it with an in-frame overlay clamped to the owner. The
-// client authors the content once and it paints identically either way.
+// editor and over the DAW. Where the platform cannot (iOS, WASM/canvas,
+// Android, LVGL, null) the host backs it with an in-frame overlay clamped to
+// the owner - not written yet, so open() fails there today. The client authors
+// the content once and it paints identically either way.
 //
 // So do NOT branch on "is this a desktop window". Ask get_clamp_size() what box
 // you will be given and lay out against that - see below.
